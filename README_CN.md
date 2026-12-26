@@ -45,7 +45,7 @@
 | **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，i7-12700H，macOS 26.7.3） |
 | **Meteor Lake-M** | `7eb2` | `7eb4`、`7eb5` | 已内置（待社区实机反馈） |
 | **Raptor Lake**（13/14 代） | `a73e`、`a76d` | `a76e`、`a73f`、`a72f`、`a71f` | 已内置（待社区实机反馈） |
-| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d`，macOS 15.8.2，ICM + 原生 `bridge0` `18.3 Gbps` TSO，PR #4） |
+| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29` / `9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d`，macOS 15.8.2，ICM + 原生 `bridge0` `18.3 Gbps` TSO，PR #4；`9a1f`，外星人 m15 R6 i7-11800H，macOS 15.8.4，ICM + 原生 `bridge0`，Issue #5） |
 | **Panther Lake-M/P**（酷睿 Ultra 3 代） | `e333`、`e334`、`e433`、`e434` | `e34e`/`e34f`/`e360`/`e337`、`e44e`/`e44f`/`e460`/`e437` | 已内置（待社区实机反馈） |
 
 ## 编译方法

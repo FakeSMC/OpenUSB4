@@ -45,7 +45,7 @@ Developed on **H3C MegaBook 14** (`Intel Core Ultra 5 228V`, macOS 26.7.3 Tahoe,
 | **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | Verified (`463e`, i7-12700H, macOS 26.7.3) |
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | Built-in (awaiting community test) |
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | Built-in (awaiting community test) |
-| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Verified (`9a1b`/`9a1d`, macOS 15.8.2, ICM + native `bridge0` `18.3 Gbps` TSO, PR #4) |
+| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29` / `9a2b`–`9a31` | Verified (`9a1b`/`9a1d`, macOS 15.8.2, ICM + native `bridge0` `18.3 Gbps` TSO, PR #4; `9a1f`, Alienware m15 R6 i7-11800H, macOS 15.8.4, ICM + native `bridge0`, Issue #5) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | Built-in (awaiting community test) |
 
 ## Build
