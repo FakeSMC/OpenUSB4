@@ -56,6 +56,21 @@ struct USB4PortSlot {
     IOThunderboltSwitchUSB4 *dsSwitchNode;
     IOThunderboltPort       *dsSwPort0Node;
     IOThunderboltPort       *dsSwPort1Node;
+
+    // Firmware ICM downstream device tracking (read-only reporting)
+    bool         icmDsConnected;
+    bool         icmDsProbePending;
+    uint64_t     icmDsRoute;
+    uint64_t     icmDsUid;
+    uint16_t     icmDsVid;
+    uint16_t     icmDsDid;
+    uint8_t      icmDsRev;
+    uint8_t      icmDsVer;
+    uint8_t      icmDsUpPort;
+    uint32_t     icmDsCurSpeed;
+    uint32_t     icmDsCurWidth;
+    char         icmDsVendorName[64];
+    char         icmDsModelName[64];
 };
 
 class OpenUSB4 : public IOService {
@@ -94,6 +109,7 @@ private:
     uint8_t  fCfgSeq;
     bool     fRingsStarted;
     bool     fUseZeroSof;
+    bool     fIsDiscrete;
     bool     fIcmMode;
     bool     fNativeUsb4Granted;
     bool     fNetEnabled;
@@ -156,7 +172,7 @@ private:
     // Linux ctl.c queues async ICM events while a synchronous ICM_CMD owns the
     // control ring. A single-slot buffer can overwrite XDOMAIN_CONNECTED when
     // several events arrive during cold boot, so use a small FIFO instead.
-    static constexpr uint8_t kDeferredIcmQueueSize = 8;
+    static constexpr uint8_t kDeferredIcmQueueSize = 16;
     uint8_t  fDeferredIcmQueue[kDeferredIcmQueueSize][CTRL_FRAME_SIZE];
     uint32_t fDeferredIcmQueueLen[kDeferredIcmQueueSize];
     uint8_t  fDeferredIcmHead;
@@ -313,7 +329,9 @@ private:
     bool icmRequest(const uint8_t *reqBytes, uint32_t reqLen,
                     uint8_t *respBuf, uint32_t respBufCap,
                     uint32_t *outRespLen, uint8_t expectedCode,
-                    uint32_t timeoutMs);
+                    uint32_t timeoutMs, uint32_t maxAttempts = 3);
+    bool waitIcmNvmAuth(uint32_t maxWaitMs, uint32_t pollIntervalMs, uint32_t *outFwSts);
+    void initLocalHostUuid(uint16_t vid, uint16_t did);
     bool icmDriverReady();
     bool icmResetPhyPort(uint8_t phyPort);
     void icmResetConnectedPhyPorts();
@@ -384,6 +402,8 @@ private:
                                  uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                  uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
                                  uint8_t dsLane1Port, uint8_t dsLane1Cap);
+    void publishIcmDownstreamTbNode(USB4PortSlot *slot);
+    void enrichIcmDownstreamTbNode(USB4PortSlot *slot);
     void removeDownstreamTbNode(USB4PortSlot *slot);
     void teardownHostTbTopology();
 

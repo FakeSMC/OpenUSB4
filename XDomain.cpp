@@ -332,8 +332,20 @@ void OpenUSB4::xdomainOnConnect(const uint8_t *localUuid, const uint8_t *remoteU
     }
     memcpy(fXdLocalUuid, localUuid, 16);
     memcpy(fXdRemoteUuid, remoteUuid, 16);
-    // Linux icm_icl_set_uuid(): root switch UUID = VS_CAP_10/11 + ffffffff x2
-    if (fPCIDevice) {
+    // Populate root switch UUID:
+    // - Integrated Intel (ICL/TGL+): Linux icm_icl_set_uuid() uses VS_CAP_10/11 + ffffffff x2.
+    // - Discrete controllers (Maple Ridge): no VS_CAP_10/11; use Host Router UUID from ROUTER_CS_7..8
+    //   cached in fSwCmLocalUuid (or fall back to the ICM event local_uuid).
+    if (fIsDiscrete) {
+        bool hasHostUuid = false;
+        for (int i = 0; i < 16; i++) {
+            if (fSwCmLocalUuid[i] != 0) {
+                hasHostUuid = true;
+                break;
+            }
+        }
+        memcpy(fXdRootUuid, hasHostUuid ? fSwCmLocalUuid : localUuid, 16);
+    } else if (fPCIDevice) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         memcpy(fXdRootUuid, &c10, 4);
@@ -423,7 +435,8 @@ void OpenUSB4::xdomainOnConnect(const uint8_t *localUuid, const uint8_t *remoteU
              (unsigned long long)route, ls, rs, os);
     setProperty("Stage7_XDomain", msg);
     if (memcmp(fXdLocalUuid, fXdRootUuid, 16) != 0) {
-        LOG("XDomain: WARNING event local_uuid != VS_CAP10/11 root uuid");
+        LOG("XDomain: WARNING event local_uuid != %s root uuid",
+            fIsDiscrete ? "ROUTER_CS_7/8" : "VS_CAP10/11");
     }
 
     if (fNetController) {
