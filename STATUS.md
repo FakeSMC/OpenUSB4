@@ -1,8 +1,14 @@
 # 雷电 4 / USB4 线进度状态（H3C MegaBook 14）
 
-> **最后更新**：2026-12-26  
+> **最后更新**：2026-12-27  
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
+>
+> **v0.10.0（新增独立 Intel Maple Ridge JHL8540/JHL8340 固件 ICM 适配 + USB4 DROM 读取，三台社区真机实测通过）**：基于 `fIsDiscrete` 严格隔离所有集成平台专属寄存器（`VS_CAP_*` / `TDM0._PS0/_PS3` / `_OSC` / `ForcePower` / `LTR` / `PHY_PORT_CS1`），新增独立式 **Intel Maple Ridge 4C (`8086:1137`) / 2C (`8086:1134`)** 固件 ICM 支持；联合社区贡献者 `@jzrodriguez98`（`jlrycm`）实现 **Depth 1 / Depth 2 只读拓扑探测**、`ICM_EVENT_DEVICE_CONNECTED/DISCONNECTED` 事件修复、以及基于 `ICM_USB4_SWITCH_OP` (`0x20` / `DROM_READ 0x24`) 的**只读 USB4 DROM 解析**（读取外设真实厂商名、产品名与硬件修订号），同时完善了独立芯片睡眠唤醒（`NHI_MAILBOX_DRV_UNLOADS` + 唤醒重建）、事件触发 RX0 屏蔽保护与 5 秒只读拓扑刷新。现有集成平台（Tiger Lake ～ Panther Lake）零行为改动。
+> - **社区三台独立 Maple Ridge (`8086:1137`) 真机实测全部通过**：
+>   - `@jzrodriguez98`（MSI Z590-A Pro + i9-10900K + MSI TB4 Maple Ridge 扩展卡，macOS 26.7.4）：`Sabrent SSD` 与 `Gopod Group Limited. USB4 NVMe SSD Pro Enclosure` 双口 40 Gb/s DROM 真名与修订号（`0x5A`）与真机 MacBook Air 完全一致，DP-in 2K 144Hz 10-bit 与原生 `bridge0` 正常；
+>   - `@hongyizhuangyuan`（HP ZBook Fury 16 G9 i9-12950HX + 板载 Maple Ridge，无额外 SSDT，macOS 26.7.3，Issue #6）：`ACASIS TBU405Pro` + SN850X PCIe 3.0 x4 + TRIM/SMART + 双口热插拔 + 连续 4 次合盖睡眠唤醒（5 min / 30 min）不断盘免拔插 + `bridge0` 正常；
+>   - `@FakeSMC`（MSI MEG Z690I UNIFY + i9-13900K + 板载 MS-4476 Maple Ridge，macOS 15.8.3，Issue #6）：`StarTech.com TB3DOCK2DPPD` 40 Gb/s 热插拔重建拓扑与 `bridge0` 正常。
 >
 > **v0.9.0（合入社区 PR #4，已完成 Lunar Lake 单机全链路与 Tiger Lake ↔ M4 Mac mini 双机雷雳网桥实机验收）**：基于社区 PR #4（`@qqaoshi888`：Tiger Lake ICM 与 ThunderboltIP 移植）重构并彻底隔离 SW CM 与 ICM 路径，修复了 Lunar Lake `REG_FW_STS` 误进 ICM、`cmuv` 降级、TX0 虚假中断、唤醒 RX0 提前解屏蔽导致 `enumerateHostRouter()` 超时等回归问题；补齐了面向 Intel 11 代～Panther Lake 的 **SW CM XDomain 协议发现 + 双向 DMA Hop 隧道**，并通过 `AppleThunderboltIPPort` 抽象父类 + `IOBuiltin`/`IOLocation` 实现 macOS 原生 **「雷雳 1 (`en6`)」与「雷雳网桥 (`bridge0`)」全自动注册**。
 > - **Tiger Lake ↔ M4 Mac mini 双机实机联调通过（感谢 `@qqaoshi888` 提供真机远程联调）**：修复 `bridge0` 下 `if_tso_v4_mtu` 默认归零导致 TSO 退化的问题，恢复 64 KB IPv4 TSO 与校验和卸载，实测 **`18.3 Gbps`** 满速且零 RX 错误；开启 Linux 主线标准的 **`TBNET_E2E` 端到端硬件流控**并对齐 Ring 1 启动顺序与 `ifconfig down/up` 断开重连，将冷启动首次建链从 `1005 ms` 卡顿 + 25% 丢包彻底治到 **`5.5 ms`（0% 丢包）**，并发流量下 **`0.4 ms`**、热插拔后 **`0.5 ms`**（新增 `-openusb4_nonet` 与 `-openusb4_noe2e` 应急开关）。

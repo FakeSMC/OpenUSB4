@@ -4,11 +4,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Intel integrated Thunderbolt 4 / USB4 SW CM NHI & TRP platform table
+// Intel Thunderbolt 4 / USB4 NHI & TRP platform table (integrated SW CM/ICM + discrete ICM)
 // Verified against Linux drivers/thunderbolt/nhi.h, coreboot pci_ids.h, and pci.ids.
 // Note: 10th Gen Ice Lake (8a17/8a0d) is intentionally excluded because Apple's native
 // IOThunderboltFamily.kext already supports those controllers.
 #define USB4_PCI_VENDOR_INTEL       0x8086
+#define kUSB4PlatDiscrete           (1U << 0) // Discrete controller (no ICL VS_CAP_* / TDM0)
 
 struct USB4PlatformEntry {
     uint16_t    vendorId;
@@ -16,38 +17,43 @@ struct USB4PlatformEntry {
     uint16_t    trpDid0;      // Paired Thunderbolt PCIe Root Port slot 0 (TRP0 / TRP2)
     uint16_t    trpDid1;      // Paired Thunderbolt PCIe Root Port slot 1 (TRP1 / TRP3)
     uint16_t    hrSwitchDid;  // Host Router ROUTER_CS_0 DID (0 if same as nhiDid)
+    uint8_t     flags;        // Platform flags (e.g. kUSB4PlatDiscrete)
     const char *modelName;    // Human-readable name for logs & System Information
 };
 
 static constexpr USB4PlatformEntry kUSB4PlatformTable[] = {
     // Tiger Lake (11th Gen)
-    { USB4_PCI_VENDOR_INTEL, 0x9a1b, 0x9a23, 0x9a25, 0x0000, "Tiger Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a1d, 0x9a27, 0x9a29, 0x0000, "Tiger Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a1f, 0x9a2b, 0x9a2d, 0x0000, "Tiger Lake-H USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a21, 0x9a2f, 0x9a31, 0x0000, "Tiger Lake-H USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1b, 0x9a23, 0x9a25, 0x0000, 0, "Tiger Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1d, 0x9a27, 0x9a29, 0x0000, 0, "Tiger Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1f, 0x9a2b, 0x9a2d, 0x0000, 0, "Tiger Lake-H USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a21, 0x9a2f, 0x9a31, 0x0000, 0, "Tiger Lake-H USB4 Host Router" },
 
     // Alder Lake (12th Gen) — verified on i7-12700H (0x463e)
-    { USB4_PCI_VENDOR_INTEL, 0x463e, 0x466e, 0x463f, 0x0000, "Alder Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x466d, 0x462f, 0x461f, 0x0000, "Alder Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x463e, 0x466e, 0x463f, 0x0000, 0, "Alder Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x466d, 0x462f, 0x461f, 0x0000, 0, "Alder Lake USB4 Host Router" },
 
     // Raptor Lake (13th/14th Gen)
-    { USB4_PCI_VENDOR_INTEL, 0xa73e, 0xa76e, 0xa73f, 0x0000, "Raptor Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xa76d, 0xa72f, 0xa71f, 0x0000, "Raptor Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa73e, 0xa76e, 0xa73f, 0x0000, 0, "Raptor Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa76d, 0xa72f, 0xa71f, 0x0000, 0, "Raptor Lake USB4 Host Router" },
 
     // Meteor Lake / Arrow Lake-S/H (shared IOE tile) — verified on Z890 Core Ultra 7 265K (0x7ec2)
-    { USB4_PCI_VENDOR_INTEL, 0x7eb2, 0x7eb4, 0x7eb5, 0x0000, "Meteor Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x7ec2, 0x7ec4, 0x7ec5, 0x0000, "Meteor Lake / Arrow Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x7ec3, 0x7ec6, 0x7ec7, 0x0000, "Meteor Lake / Arrow Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7eb2, 0x7eb4, 0x7eb5, 0x0000, 0, "Meteor Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7ec2, 0x7ec4, 0x7ec5, 0x0000, 0, "Meteor Lake / Arrow Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7ec3, 0x7ec6, 0x7ec7, 0x0000, 0, "Meteor Lake / Arrow Lake USB4 Host Router" },
 
     // Lunar Lake-M (Core Ultra 200V) — verified on H3C MegaBook 14 Core Ultra 5 228V (0xa833)
-    { USB4_PCI_VENDOR_INTEL, 0xa833, 0xa84e, 0xa84f, 0xa000, "Lunar Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xa834, 0xa860, 0xa837, 0xa000, "Lunar Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa833, 0xa84e, 0xa84f, 0xa000, 0, "Lunar Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa834, 0xa860, 0xa837, 0xa000, 0, "Lunar Lake USB4 Host Router" },
 
     // Panther Lake (Core Ultra Series 3)
-    { USB4_PCI_VENDOR_INTEL, 0xe333, 0xe34e, 0xe34f, 0x0000, "Panther Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe334, 0xe360, 0xe337, 0x0000, "Panther Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe433, 0xe44e, 0xe44f, 0x0000, "Panther Lake-P USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe434, 0xe460, 0xe437, 0x0000, "Panther Lake-P USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe333, 0xe34e, 0xe34f, 0x0000, 0, "Panther Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe334, 0xe360, 0xe337, 0x0000, 0, "Panther Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe433, 0xe44e, 0xe44f, 0x0000, 0, "Panther Lake-P USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe434, 0xe460, 0xe437, 0x0000, 0, "Panther Lake-P USB4 Host Router" },
+
+    // Discrete Intel Maple Ridge Thunderbolt 4 / USB4 controllers (JHL8340 2C / JHL8540 4C)
+    { USB4_PCI_VENDOR_INTEL, 0x1134, 0x0000, 0x0000, 0x0000, kUSB4PlatDiscrete, "Intel Maple Ridge 2C USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x1137, 0x0000, 0x0000, 0x0000, kUSB4PlatDiscrete, "Intel Maple Ridge 4C USB4 Host Router" },
 };
 
 static inline const USB4PlatformEntry *usb4FindPlatformByNhi(uint16_t vendorId, uint16_t nhiDid) {
@@ -136,9 +142,12 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
 #define NHI_REG_INMAIL_CMD_MASK     0x000000ffU
 #define NHI_REG_DMA_MISC_INT_AUTO_CLEAR (1U << 2)
 
-// NHI mailbox commands (Linux enum nhi_mailbox_cmd / drivers/thunderbolt/nhi.h)
+// NHI mailbox commands & firmware modes (Linux drivers/thunderbolt/nhi.h)
 #define NHI_MAILBOX_DRV_UNLOADS         0x07U
 #define NHI_MAILBOX_ALLOW_ALL_DEVS      0x23U
+#define NHI_FW_SAFE_MODE                0U
+#define NHI_FW_AUTH_MODE                1U
+#define NHI_FW_EP_MODE                  2U
 #define NHI_FW_CM_MODE                  3U
 
 // Linux drivers/thunderbolt/icm.c: icm_reset_phy_port() / PHY_PORT_CS1.
@@ -364,6 +373,7 @@ enum USB4CfgPkgType : uint8_t {
 #define USB4_ICM_FLAGS_SLEVEL_SHIFT 3U
 #define USB4_ICM_FLAGS_SLEVEL_MASK  0x18U
 #define USB4_ICM_FLAGS_DUAL_LANE    (1U << 5)
+#define USB4_ICM_FLAGS_SPEED_GEN3   (1U << 7)
 #define USB4_ICM_FLAGS_WRITE        (1U << 7)
 #define USB4_ICM_TR_FLAGS_RTD3      (1U << 6)
 #define USB4_ICM_TR_INFO_SLEVEL_MASK        0x7U
@@ -374,6 +384,21 @@ enum USB4CfgPkgType : uint8_t {
 #define USB4_ICM_LINK_INFO_APPROVED         (1U << 8)
 #define USB4_ICM_LINK_INFO_REJECTED         (1U << 9)
 #define USB4_ICM_LINK_INFO_BOOT             (1U << 10)
+
+// ICM ep_name TLV entry types (DROM generic entries + Intel VSS)
+#define USB4_EP_NAME_VENDOR         0x01U
+#define USB4_EP_NAME_MODEL          0x02U
+#define USB4_EP_NAME_INTEL_VSS      0x10U
+
+// USB4 Router Operations via ICM_USB4_SWITCH_OP (Linux drivers/thunderbolt/usb4.c & tb_regs.h)
+#define USB4_SWITCH_OP_DROM_READ    0x0024U
+#define USB4_DROM_ADDRESS_SHIFT     2U
+#define USB4_DROM_ADDRESS_MASK      0x00007ffcU
+#define USB4_DROM_SIZE_SHIFT        15U
+#define USB4_DROM_SIZE_MASK         0x000f8000U
+#define USB4_DROM_DATA_START        13U
+#define USB4_DROM_HEADER_SIZE_V1    22U
+#define USB4_DROM_HEADER_SIZE_V3    16U
 
 // USB4 Configuration Spaces (enum tb_cfg_space)
 enum USB4CfgSpace : uint8_t {
