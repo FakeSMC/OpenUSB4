@@ -1,6 +1,6 @@
 <h1 align="center">OpenUSB4</h1>
 
-<p align="center"><b>Native macOS Thunderbolt 4 / USB4 driver for Intel integrated controllers</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe · Native Thunderbolt Bridge · S0ix · Intel 11th Gen to Core Ultra</p>
+<p align="center"><b>Native macOS Thunderbolt 3 / 4 / USB4 driver for Intel integrated controllers</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe · Native Thunderbolt Bridge · S0ix · Intel NUC8 &amp; 11th Gen to Core Ultra</p>
 
 <p align="center"><a href="https://github.com/yuanshuai2017/OpenUSB4/releases/latest"><img src="https://img.shields.io/github/v/release/yuanshuai2017/OpenUSB4?label=release"></a> <img src="https://img.shields.io/badge/macOS-15%20%26%2026-blue"> <img src="https://img.shields.io/badge/arch-x86__64-lightgrey"> <img src="https://img.shields.io/badge/license-BSD--3--Clause-green"></p>
 
@@ -10,7 +10,9 @@ If it works for you, a ⭐ on [GitHub](https://github.com/yuanshuai2017/OpenUSB4
 
 ---
 
-OpenUSB4 is a native macOS Software Connection Manager (SW CM) and Firmware ICM kernel driver for Intel integrated Thunderbolt 4 / USB4 controllers. No DSDT or `SSDT-XOSI` edits are required — it negotiates ACPI `_PS0`/`_OSC`, establishes 40 Gb/s dual-lane PCIe tunnels, publishes native System Information topology, and registers macOS's built-in Thunderbolt Bridge (`bridge0`).
+OpenUSB4 is a native macOS Software Connection Manager (SW CM) and Firmware ICM kernel driver for Intel integrated Thunderbolt 3 / 4 / USB4 controllers (including NUC8 Alpine Ridge ICM). On SW CM and Tiger Lake ICM platforms no DSDT or `SSDT-XOSI` edits are required — it negotiates ACPI `_PS0`/`_OSC`, establishes 40 Gb/s dual-lane PCIe tunnels, publishes native System Information topology, and registers macOS's built-in Thunderbolt Bridge (`bridge0`).
+
+**NUC8 (Alpine Ridge TB3 ICM) is different**: the controller is power-gated when no cable is attached, so it needs a small set of OpenCore ACPI patches to force power and run the OEM `OSUP` handshake before PCI enumeration. See [Models/NUC8/README.md](Models/NUC8/README.md) (English) / [Models/NUC8/README_CN.md](Models/NUC8/README_CN.md) (中文) for the complete, verified setup.
 
 ## What works
 
@@ -18,6 +20,7 @@ OpenUSB4 is a native macOS Software Connection Manager (SW CM) and Firmware ICM 
 | --- | --- | --- |
 | 40 Gb/s Dual-Lane Bonding & PCIe tunneling (NVMe, docks, etc.) | SW CM (12th Gen – Core Ultra) | ✅ Works |
 | Hot-plug, dual-port swap & cold-boot / reboot without replugging | SW CM | ✅ Works |
+| No-cable cold boot enumeration, repeated hot-plug, sleep/wake, Type-C storage/dock/DP video & `bridge0` (`0.5 ms`, iperf3 4-stream 16.2 G/S TX / 19.1 G/S RX) | NUC8 Alpine Ridge ICM (with [ACPI patches](Models/NUC8/README.md)) | ✅ Works |
 | Native **System Information → Thunderbolt/USB4** (`SPThunderboltDataType`) | SW CM & ICM | ✅ Works |
 | Pure MSI event-driven mode & S0ix sleep / wake (`D3hot` + `TDM0._PS3` + TRP LTR reset) | Lunar Lake / SW CM | ✅ Works |
 | Native **Thunderbolt Bridge (`bridge0`)** with 64 KB IPv4 TSO & `TBNET_E2E` | Tiger Lake ICM | ✅ Works |
@@ -39,6 +42,7 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 
 | Generation | NHI PCI IDs (`8086:xxxx`) | Paired TRP IDs | Status |
 | --- | --- | --- | --- |
+| **Intel NUC8** (Bean Canyon / Hades Canyon, Alpine Ridge C TB3 ICM) | `15d9` (JHL6340 2C), `15d2` (JHL6540 4C) | `15da`, `15d3` | ✅ Verified (`15d9`, NUC8i5BEK ↔ Mac mini M4 Thunderbolt Bridge; no-cable controller detection, cold boot, hot-plug, sleep/wake, Type-C drive/dock/DP video — requires the [NUC8 ACPI patches](Models/NUC8/README.md)) |
 | **Lunar Lake-M** (Core Ultra 200V) | `a833`, `a834` | `a84e`, `a84f`, `a860`, `a837` | ✅ Verified (`a833`, macOS 26.7.3) |
 | **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`, `7ec3` | `7ec4`, `7ec5`, `7ec6`, `7ec7` | ✅ Verified (`7ec2`, Z890, macOS 15.8.1) |
 | **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | ✅ Verified (`463e`, i7-12700H, macOS 26.7.3) |
@@ -47,14 +51,15 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | 🧪 Built-in (awaiting test) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | 🧪 Built-in (awaiting test) |
 
-Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple's native `IOThunderboltFamily.kext` already handles it) and **discrete controllers** (Alpine Ridge, Titan Ridge, Maple Ridge `1137`/`1134`).
+Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple's native `IOThunderboltFamily.kext` already handles it) and **other discrete controllers** (non-NUC8 Alpine Ridge, Titan Ridge, Maple Ridge `1137`/`1134`). NUC8's onboard Alpine Ridge C uses the dedicated Linux `icm_ar_ops` message layout (FR/AR ICM packets, no ICL VSEC registers).
 
 ## Install
 
 1. Download `OpenUSB4.kext` from [Releases](https://github.com/yuanshuai2017/OpenUSB4/releases) (or build from source).
 2. Copy `OpenUSB4.kext` to `EFI/OC/Kexts/` and add it under `Kernel → Add` in `EFI/OC/config.plist` (replace `LNLUSB4.kext` if upgrading).
 3. Do **not** install into `/Library/Extensions` or load via `kmutil load` / AuxKC.
-4. Keep a backup EFI and verify Apple's `IOThunderboltFamily.kext` is not loaded (`kextstat | grep IOThunderbolt`) to avoid class-name conflicts with `TBReportNodes`.
+4. Keep a backup EFI and verify Apple's `IOThunderboltFamily.kext` is not loaded (`kextstat | grep IOThunderbolt`) to avoid class-name conflicts with `TBReportNodes`. `IOProbeScore=1000` lets OpenUSB4 win over `AppleThunderboltNHI` on `0x15xx`.
+5. **On NUC8 only**: apply the ACPI patches and OpenCore settings from [Models/NUC8/README.md](Models/NUC8/README.md) (中文版：[Models/NUC8/README_CN.md](Models/NUC8/README_CN.md)). They are not needed on Tiger Lake or newer platforms.
 
 ### Boot arguments
 
@@ -66,9 +71,10 @@ Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple'
 
 ## Known notes
 
+- **NUC8 / Alpine Ridge Thunderbolt 3 ICM**: In BIOS, disable "Thunderbolt BIOS Assist Mode" and set Security Level to `No Security` / `Legacy` so the ICM firmware authorizes devices automatically (the driver sends `NHI_MAILBOX_ALLOW_ALL_DEVS`). The NUC8 onboard controller is power-gated by default and appears as `0xFFFFFFFF` (cloaked) after force power until the OEM `OSUP` register handshake exposes `8086:15d9`; the [NUC8 ACPI patches](Models/NUC8/README.md) perform `TBFP(One,One)` + `TINI/OSUP` during `RP05._INI`, and the driver clears `IOPCIEjectable` across the RP05 subtree (derived from PCIe Slot Capabilities, not `_RMV`) so no "Eject USB controller" menu appears. Force power stays asserted in S0 (~1–2 W idle): Alpine Ridge has no AR-specific RTD3/D3 path in either Linux or Windows drivers, and removing force power breaks repeated hot-plug and Type-C USB3. Link speed is `20 Gb/s` (2 × 10 Gb/s). On cold boot with a cable attached, the driver performs one `PHY_PORT_CS1` retrain (matching Linux `icm_firmware_init()`) so the XDomain data path is rebuilt without replugging. Verified: no-cable controller detection, no ejectable USB controller menu, cold boot, hot-plug, sleep/wake, Type-C drive/dock/DP video output, and `bridge0` (`0.5 ms` latency; iperf3 4-stream `16.2 G/S` TX / `19.1 G/S` RX). Not tested: Thunderbolt drive enclosures and Thunderbolt eGPU docks.
 - **Tiger Lake ICM first-link idle ping**: On 11th Gen Tiger Lake (ICM firmware), the first link after boot sees ~`5.5 ms` idle ping (0% loss; drops to ~`0.4 ms` under load / `18.3 Gbps`). Replugging the cable once brings idle ping down to ~`0.5 ms`. SW CM platforms (12th Gen+) are unaffected.
 - **NullMoth NVIDIA driver compatibility**: When an NVIDIA dGPU shares the `PC00` root bridge with Thunderbolt, `IOPCIFamily` bridge reconfiguration on hot-plug/wake can trigger a NullMoth CE hang ([nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)).
-- **ExpressCard menu bar icon**: macOS may show the native ExpressCard eject icon when a hot-pluggable PCIe NVMe is attached; hold `⌘` and drag it off the menu bar to hide it.
+- **ExpressCard menu bar icon**: on platforms other than NUC8, macOS may show the native ExpressCard eject icon when a hot-pluggable PCIe NVMe is attached; hold `⌘` and drag it off the menu bar to hide it.
 
 ## Reporting a problem
 

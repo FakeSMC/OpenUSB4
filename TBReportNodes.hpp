@@ -61,7 +61,8 @@ void tbSetPortLinkProperties(IOThunderboltPort *portNode,
                              uint32_t supSpeed,
                              uint32_t supWidth,
                              uint32_t curSpeed,
-                             uint32_t curWidth);
+                             uint32_t curWidth,
+                             uint32_t maxSupSpeed = 0); // 0 = no clamp
 void tbSetSwitchProperties(IOThunderboltSwitchUSB4 *swNode,
                            uint32_t depth,
                            uint64_t route,

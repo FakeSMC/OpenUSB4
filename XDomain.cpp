@@ -1198,21 +1198,40 @@ bool OpenUSB4::icmApproveXDomain(uint16_t transmitPath, uint16_t transmitRing,
     if (!fXdUp) {
         return false;
     }
+    // Linux icm_fr_approve_xdomain_paths() (Alpine Ridge) uses link_info + uuid
+    // + paths (32 bytes); icm_tr_approve_xdomain_paths() (Tiger Lake+) adds
+    // route_hi/lo (36 bytes).
     uint8_t req[36];
+    uint32_t reqLen = 36;
     bzero(req, sizeof(req));
     req[0] = USB4_ICM_APPROVE_XDOMAIN;
-    xdPut32(req + 4, static_cast<uint32_t>(fXdRoute >> 32));
-    xdPut32(req + 8, static_cast<uint32_t>(fXdRoute & 0xffffffffULL));
-    memcpy(req + 12, fXdRemoteUuid, 16);
-    xdPut16(req + 28, transmitPath);
-    xdPut16(req + 30, transmitRing);
-    xdPut16(req + 32, receivePath);
-    xdPut16(req + 34, receiveRing);
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        // struct icm_fr_pkg_approve_xdomain: hdr[4], reserved[2],
+        // link_info[2], remote_uuid[16], tp[2], tr[2], rp[2], rr[2] (32 bytes).
+        // Linux icm_fr_approve_xdomain_paths():
+        // link_info = xd->depth << ICM_LINK_INFO_DEPTH_SHIFT | xd->link
+        // offset 4 is reserved (must stay 0); link_info belongs at offset 6.
+        xdPut16(req + 6, static_cast<uint16_t>(fXdLinkInfo & (0x7U | (0xfU << 4))));
+        memcpy(req + 8, fXdRemoteUuid, 16);
+        xdPut16(req + 24, transmitPath);
+        xdPut16(req + 26, transmitRing);
+        xdPut16(req + 28, receivePath);
+        xdPut16(req + 30, receiveRing);
+        reqLen = 32;
+    } else {
+        xdPut32(req + 4, static_cast<uint32_t>(fXdRoute >> 32));
+        xdPut32(req + 8, static_cast<uint32_t>(fXdRoute & 0xffffffffULL));
+        memcpy(req + 12, fXdRemoteUuid, 16);
+        xdPut16(req + 28, transmitPath);
+        xdPut16(req + 30, transmitRing);
+        xdPut16(req + 32, receivePath);
+        xdPut16(req + 34, receiveRing);
+    }
 
     uint8_t resp[36];
     bzero(resp, sizeof(resp));
     uint32_t respLen = 0;
-    if (!icmRequest(req, sizeof(req), resp, sizeof(resp), &respLen,
+    if (!icmRequest(req, reqLen, resp, sizeof(resp), &respLen,
                     USB4_ICM_APPROVE_XDOMAIN, 5000)) {
         setProperty("Stage7_ApproveXDomain", "timeout");
         return false;
@@ -1609,6 +1628,24 @@ void OpenUSB4::tbipReclaimTxLocked() {
 }
 
 bool OpenUSB4::icmDisconnectXDomain() {
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        // Linux icm_fr_disconnect_xdomain_paths(): NHI_MAILBOX_DISCONNECT_PA/PB
+        // with data 1 then 2 (no ICM control-packet exchange on Alpine Ridge).
+        uint8_t phyPort = static_cast<uint8_t>((fXdLinkInfo & 0x7U) ? ((fXdLinkInfo & 0x7U) - 1) >> 1 : 0);
+        uint8_t cmd = phyPort ? NHI_MAILBOX_DISCONNECT_PB : NHI_MAILBOX_DISCONNECT_PA;
+        bool m1 = nhiMailboxCmd(cmd, 1);
+        IODelay(50);
+        bool m2 = nhiMailboxCmd(cmd, 2);
+        char val[64];
+        snprintf(val, sizeof(val), "ar pa/pb=0x%02x port=%u mailbox=%u/%u",
+                 cmd, phyPort, m1 ? 1 : 0, m2 ? 1 : 0);
+        setProperty("Stage7_DisconnectXDomain", val);
+        LOG("ICM: DISCONNECT_XDOMAIN %s", val);
+        // Best-effort: firmware may be asleep; do not wedge reconnect logic.
+        fTbipPathTeardownFailed = false;
+        setProperty("Stage7_PathTeardown", "ok");
+        return true;
+    }
     // Linux icm_tr_disconnect_xdomain_paths(): stage 1, sleep 10-50us, stage 2
     bool allOk = true;
     for (int stage = 1; stage <= 2; stage++) {

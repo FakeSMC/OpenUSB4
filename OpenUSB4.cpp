@@ -1,6 +1,7 @@
 #include "OpenUSB4.hpp"
 #include "TBNetwork.hpp"
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
 
@@ -18,6 +19,125 @@ static inline void memoryBarrier() {
     __asm__ volatile("mfence" ::: "memory");
 }
 
+// Alpine Ridge (NUC8) Thunderbolt tunnel: IOPCIFamily tags the RP05 tunnel
+// root (IOPCIHPType=33) and its PXSX/TBL1/NHI0 descendants (IOPCIHPType=32)
+// with IOPCIEjectable=Yes. On unplug, IOPCIDevice::setProperties(IOPCIOnline=false)
+// walks up the provider chain to the topmost IOPCIEjectable node and calls
+// requestProbe(kIOPCIProbeOptionEject | kIOPCIProbeOptionDone), which tears
+// down the whole PCI subtree before OpenUSB4::stop() is entered, and also
+// creates the menu-bar "Eject Card" entries. Alpine Ridge's NHI is a permanent
+// PCI function whose link/cable state is reported by ICM events, so drop those
+// ejectable tags on the AR path only; the Tiger Lake / ICL path is untouched.
+static uint32_t clearArPciEjectableChain(IOService *fromNode) {
+    uint32_t cleared = 0;
+    for (IOService *node = fromNode; node != NULL; node = node->getProvider()) {
+        // IOPCIDevice::setProperties() tests IOPCIEjectable by presence only.
+        if (node->getProperty("IOPCIEjectable")) {
+            node->removeProperty("IOPCIEjectable");
+            ++cleared;
+            LOG("AR PCI ejectable: removed IOPCIEjectable from %s",
+                node->getName() ? node->getName() : "(unknown)");
+        }
+        static const char *kBooleanEjectKeys[] = { "Ejectable", "Removable" };
+        for (unsigned i = 0; i < 2; ++i) {
+            OSBoolean *flag = OSDynamicCast(OSBoolean, node->getProperty(kBooleanEjectKeys[i]));
+            if (flag && flag->isTrue()) {
+                node->removeProperty(kBooleanEjectKeys[i]);
+                ++cleared;
+                LOG("AR PCI ejectable: removed %s from %s",
+                    kBooleanEjectKeys[i], node->getName() ? node->getName() : "(unknown)");
+            }
+        }
+    }
+    return cleared;
+}
+
+// Alpine Ridge NUC8: IOPCIFamily derives IOPCIEjectable from the PCIe Slot
+// Capabilities register, not from ACPI _RMV or _DSM "PCIHotplugCapable".
+// Even with _RMV=Zero and PCIHotplugCapable=0, TBL3.TBTU (8086:15db,
+// AppleUSBXHCIAR provider) is still tagged IOPCIEjectable=Yes and produces
+// the "Eject USB controller" menu entry. Strip that property across the
+// whole RP05 subtree on AR only.
+static uint32_t stripArEjectableNode(IOService *node) {
+    uint32_t cleared = 0;
+    if (node->getProperty("IOPCIEjectable")) {
+        node->removeProperty("IOPCIEjectable");
+        ++cleared;
+    }
+    static const char *kBooleanEjectKeys[] = { "Ejectable", "Removable" };
+    for (unsigned i = 0; i < 2; ++i) {
+        OSBoolean *flag = OSDynamicCast(OSBoolean, node->getProperty(kBooleanEjectKeys[i]));
+        if (flag && flag->isTrue()) {
+            node->removeProperty(kBooleanEjectKeys[i]);
+            ++cleared;
+        }
+    }
+    return cleared;
+}
+
+static const char *arFindSubstr(const char *hay, const char *needle) {
+    if (!hay || !needle) {
+        return NULL;
+    }
+    unsigned n = 0;
+    while (needle[n]) {
+        ++n;
+    }
+    if (!n) {
+        return hay;
+    }
+    for (const char *p = hay; *p; ++p) {
+        unsigned i = 0;
+        while (i < n && p[i] == needle[i]) {
+            ++i;
+        }
+        if (i == n) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static uint32_t clearArPciEjectableTree(IOService *fromNode) {
+    IOService *root = fromNode;
+    for (IOService *node = fromNode; node != NULL; node = node->getProvider()) {
+        if (!OSDynamicCast(IOPCIDevice, node)) {
+            continue;
+        }
+        OSObject *prop = node->copyProperty("acpi-path");
+        OSString *path = OSDynamicCast(OSString, prop);
+        const char *cstr = path ? path->getCStringNoCopy() : NULL;
+        const char *rp = arFindSubstr(cstr, "/RP05@");
+        bool isRP05Root = (rp != NULL);
+        if (rp) {
+            for (const char *p = rp + 6; *p; ++p) {
+                if (*p == '/') {
+                    isRP05Root = false;
+                    break;
+                }
+            }
+        }
+        OSSafeReleaseNULL(prop);
+        if (isRP05Root) {
+            root = node;
+            break;
+        }
+    }
+    uint32_t cleared = 0;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(
+        root, gIOServicePlane, kIORegistryIterateRecursively);
+    if (it) {
+        IOService *svc;
+        while ((svc = OSDynamicCast(IOService, it->getNextObject())) != NULL) {
+            if (OSDynamicCast(IOPCIDevice, svc)) {
+                cleared += stripArEjectableNode(svc);
+            }
+        }
+        it->release();
+    }
+    return cleared;
+}
+
 bool OpenUSB4::init(OSDictionary *dict) {
     if (!super::init(dict)) {
         return false;
@@ -29,6 +149,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fPCIOpened = false;
     fHopCount = 0;
     fForcePowerAsserted = false;
+    fArEjectableSweepLeft = 0;
     fPmCapOffset = 0;
 
     fTxRingDescMem = nullptr;
@@ -50,6 +171,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fRingsStarted = false;
     fUseZeroSof = true; // Match Windows Usb4HostRouter.sys (SOF=0, EOF=PDF)
     fIcmMode = false;
+    fIcmOps = kUSB4IcmOpsIcl;
     fNativeUsb4Granted = false;
     fNetEnabled = true;
     fTbipE2eEnabled = true;
@@ -104,6 +226,7 @@ bool OpenUSB4::init(OSDictionary *dict) {
     bzero(fXdLocalUuid, sizeof(fXdLocalUuid));
     bzero(fXdRemoteUuid, sizeof(fXdRemoteUuid));
     bzero(fXdRootUuid, sizeof(fXdRootUuid));
+    fXdLinkInfo = 0;
     fLocalMaxHop = 15;
     bzero(fXdLocalMac, sizeof(fXdLocalMac));
     bzero(fXdPropBlock, sizeof(fXdPropBlock));
@@ -240,7 +363,9 @@ IOService *OpenUSB4::probe(IOService *provider, SInt32 *score) {
         return nullptr;
     }
 
-    LOG("probe: matched %s (0x%04x:0x%04x)", plat->modelName, vid, did);
+    fIcmOps = plat->icmOps;
+    LOG("probe: matched %s (0x%04x:0x%04x) icmOps=%u",
+        plat->modelName, vid, did, fIcmOps);
 
     return res;
 }
@@ -408,7 +533,64 @@ void OpenUSB4::probeACPI() {
     OSSafeReleaseNULL(sbEntry);
 }
 
+bool OpenUSB4::arOsupHandshake() {
+    // Mirror OEM DSDT \_GPE.OSUP(MMTB(), 0) as an idempotent re-handshake
+    // after BAR0 is mapped: DP2T (BAR0+0x54C) = 0x0D, poll DT2P (BAR0+0x548)
+    // bit0 up to 100 x 50ms, bail out if DT2P == 0xFFFFFFFF (the default
+    // cloaked value after TBFP force power, before OSUP exposes VID/DID),
+    // then clear DP2T.
+    if (!fBar0Base || fBar0Len < (NHI_AR_REG_DP2T + sizeof(uint32_t))) {
+        setProperty("Stage2_AR_OSUP", "no_bar0");
+        return false;
+    }
+
+    uint32_t dt2p = readMMIO32(NHI_AR_REG_DT2P);
+    publishHexProp("Stage2_AR_DT2P_Before", dt2p, 32);
+    writeMMIO32(NHI_AR_REG_DP2T, NHI_AR_DP2T_OSUP);
+
+    bool acked = false;
+    uint32_t polls = 0;
+    for (uint32_t i = 0; i < NHI_AR_OSUP_POLLS; i++) {
+        IOSleep(NHI_AR_OSUP_DELAY_MS);
+        polls = i + 1;
+        dt2p = readMMIO32(NHI_AR_REG_DT2P);
+        if (dt2p == NHI_AR_DT2P_CLOAKED) {
+            setProperty("Stage2_AR_OSUP", "dev_cloaked");
+            publishHexProp("Stage2_AR_DT2P_Final", dt2p, 32);
+            publishHexProp("Stage2_AR_OSUP_Polls", polls, 32);
+            writeMMIO32(NHI_AR_REG_DP2T, NHI_AR_DP2T_CLEAR);
+            LOG("AR OSUP: device cloaked after %u polls (DT2P=0x%08x)", polls, dt2p);
+            return false;
+        }
+        if (dt2p & NHI_AR_DT2P_ACK) {
+            acked = true;
+            break;
+        }
+    }
+
+    writeMMIO32(NHI_AR_REG_DP2T, NHI_AR_DP2T_CLEAR);
+    publishHexProp("Stage2_AR_DT2P_Final", dt2p, 32);
+    publishHexProp("Stage2_AR_DP2T_Final", readMMIO32(NHI_AR_REG_DP2T), 32);
+    publishHexProp("Stage2_AR_OSUP_Polls", polls, 32);
+    setProperty("Stage2_AR_OSUP", acked ? "ack" : "timeout");
+    LOG("AR OSUP: %s after %u polls (DT2P=0x%08x)", acked ? "ack" : "timeout", polls, dt2p);
+    return acked;
+}
+
 bool OpenUSB4::assertForcePower(bool enable) {
+    // Alpine Ridge (NUC8) has no ICL VSEC ForcePower register; its NHI is
+    // powered by OEM \_SB.TBFP(One, One) from the force-power SSDT. Touching
+    // PCI config 0xfc on AR would hit unrelated capabilities — leave it alone.
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        // informational tag only: AR power-on is performed by OEM \_SB.TBFP
+        // in the SSDT _INI path, not by this driver.
+        setProperty("Stage2_ForcePower", "oem_tbfp_acpi");
+        fForcePowerAsserted = false;
+        if (enable) {
+            (void)arOsupHandshake();
+        }
+        return true;
+    }
     uint32_t val = fPCIDevice->configRead32(NHI_CFG_VS_CAP_22);
     if (enable) {
         val |= VS_CAP_22_FORCE_POWER;
@@ -448,6 +630,10 @@ bool OpenUSB4::assertForcePower(bool enable) {
 }
 
 void OpenUSB4::configureLTR() {
+    // ICL VSEC LTR registers (VS_CAP_15/16) do not exist on Alpine Ridge.
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        return;
+    }
     // Matches Linux icl_nhi_set_ltr()
     uint32_t maxLtr = fPCIDevice->configRead32(NHI_CFG_VS_CAP_16) & 0xffffU;
     uint32_t ltr = (maxLtr << 16) | maxLtr;
@@ -928,6 +1114,10 @@ bool OpenUSB4::nhiMailboxCmd(uint8_t cmd, uint32_t data) {
 // firmware can lose the XDomain context and no re-plug can recover the control
 // channel until a full reboot.
 bool OpenUSB4::iclNhiLcMailboxCmd(uint8_t cmd) {
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        setProperty("Stage5_LC_Mailbox", "not_applicable_alpine_ridge");
+        return true;
+    }
     if (!fPCIDevice) {
         return false;
     }
@@ -1290,20 +1480,30 @@ bool OpenUSB4::icmDriverReady() {
         return false;
     }
 
+    // struct icm_ar_pkg_driver_ready_response: hdr[4], romver[1], ramver[1], info[2]
     // struct icm_tr_pkg_driver_ready_response: hdr[4], reserved1[2], info[2],
-    // nvm_version[4], device_id[2], reserved2[2]
+    //     nvm_version[4], device_id[2], reserved2[2]
     uint16_t info = static_cast<uint16_t>(static_cast<uint16_t>(resp[6]) |
                                           (static_cast<uint16_t>(resp[7]) << 8));
-    uint16_t devId = static_cast<uint16_t>(static_cast<uint16_t>(resp[12]) |
-                                           (static_cast<uint16_t>(resp[13]) << 8));
-    fIcmSecurityLevel = static_cast<uint16_t>(info & USB4_ICM_TR_INFO_SLEVEL_MASK);
-    fIcmProtoVersion  = static_cast<uint8_t>((info & USB4_ICM_TR_INFO_PROTO_VERSION_MASK)
-                                           >> USB4_ICM_TR_INFO_PROTO_VERSION_SHIFT);
-    char val[96];
-    snprintf(val, sizeof(val),
-             "ok flags=0x%02x slevel=%u proto=%u nvm=0x%02x%02x%02x%02x did=0x%04x",
-             resp[1], fIcmSecurityLevel, fIcmProtoVersion,
-             resp[8], resp[9], resp[10], resp[11], devId);
+    char val[128];
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        fIcmSecurityLevel = static_cast<uint16_t>(info & USB4_ICM_AR_INFO_SLEVEL_MASK);
+        fIcmProtoVersion  = 0;
+        snprintf(val, sizeof(val),
+                 "ok ar flags=0x%02x slevel=%u rom=0x%02x ram=0x%02x bootacl=%u",
+                 resp[1], fIcmSecurityLevel, resp[4], resp[5],
+                 (info & USB4_ICM_AR_INFO_BOOT_ACL_SUPPORTED) ? 1 : 0);
+    } else {
+        uint16_t devId = static_cast<uint16_t>(static_cast<uint16_t>(resp[12]) |
+                                               (static_cast<uint16_t>(resp[13]) << 8));
+        fIcmSecurityLevel = static_cast<uint16_t>(info & USB4_ICM_TR_INFO_SLEVEL_MASK);
+        fIcmProtoVersion  = static_cast<uint8_t>((info & USB4_ICM_TR_INFO_PROTO_VERSION_MASK)
+                                               >> USB4_ICM_TR_INFO_PROTO_VERSION_SHIFT);
+        snprintf(val, sizeof(val),
+                 "ok flags=0x%02x slevel=%u proto=%u nvm=0x%02x%02x%02x%02x did=0x%04x",
+                 resp[1], fIcmSecurityLevel, fIcmProtoVersion,
+                 resp[8], resp[9], resp[10], resp[11], devId);
+    }
     setProperty("Stage2_ICM_DriverReady", val);
     LOG("ICM: driver ready accepted (%s)", val);
     return true;
@@ -1418,14 +1618,18 @@ bool OpenUSB4::icmInit() {
     if (!fRingsStarted || !fBar0Base) {
         return false;
     }
-    // Linux icm_tgl_is_supported() / icm_firmware_start(): wait for
+    // Linux icm_tgl_is_supported() / icm_ar_get_mode(): wait for
     // REG_FW_STS_NVM_AUTH_DONE before expecting ICM_DRIVER_READY to work.
+    // Alpine Ridge waits up to 3s (60 x 50ms) as in icm_ar_get_mode().
     // On a cold boot with a cable attached, NVM auth can still be in flight
     // when our kext starts; sending the handshake too early loses the boot-time
     // XDOMAIN_CONNECTED notification.
     uint32_t fwSts = readMMIO32(NHI_REG_FW_STS);
-    for (int i = 0; i < 100 && !(fwSts & NHI_REG_FW_STS_NVM_AUTH); i++) {
-        IOSleep(1);
+    bool ar = (fIcmOps == kUSB4IcmOpsAlpineRidge);
+    int nvmRetries = ar ? 60 : 100;
+    uint32_t nvmSleepMs = ar ? 50 : 1;
+    for (int i = 0; i < nvmRetries && !(fwSts & NHI_REG_FW_STS_NVM_AUTH); i++) {
+        IOSleep(nvmSleepMs);
         fwSts = readMMIO32(NHI_REG_FW_STS);
     }
     publishHexProp("Stage2_ICM_FW_STS", fwSts, 32);
@@ -1436,7 +1640,7 @@ bool OpenUSB4::icmInit() {
         return false;
     }
     fIcmMode = false;
-    setProperty("Stage2_ICM_Mode", "firmware_icm");
+    setProperty("Stage2_ICM_Mode", ar ? "firmware_icm_alpine_ridge" : "firmware_icm");
     // Linux tb_domain_add() holds tb->lock from tb_ctl_start() through
     // icm_start() (root switch + ports enumerated); ICM event work is queued
     // but not dispatched until that lock is released. Mirror that ordering so
@@ -1444,13 +1648,33 @@ bool OpenUSB4::icmInit() {
     // exists in our driver state.
     fIcmEventsBlocked = true;
 
+    // Alpine Ridge only (Linux icm_firmware_init() -> icm_ar_get_mode()):
+    // send NHI_MAILBOX_ALLOW_ALL_DEVS after NVM_AUTH_DONE so firmware
+    // authorizes all Thunderbolt devices without a userspace CM.
+    // ICL/Tiger Lake keeps its original ALLOW_ALL_DEVS handling in start().
+    if (ar) {
+        uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
+        setProperty("Stage2_OPMODE", opMode, 32);
+        if (opMode == NHI_FW_CM_MODE) {
+            bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+            setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+        } else {
+            setProperty("Stage2_Mailbox_AllowAll", "safe_mode");
+        }
+    }
+
     // Linux icm_firmware_init(): reset already-UP physical links once before
     // sending ICM_DRIVER_READY so cold-boot pre-trained links retrain and
-    // re-emit XDOMAIN_CONNECTED. Linux icm_complete() (resume) does not do
-    // this, hence the one-shot flag.
+    // re-emit XDOMAIN_CONNECTED. ICL/TGL uses the control-ring path here;
+    // Alpine Ridge retrains after the first ICM_DRIVER_READY once root switch
+    // config space is confirmed readable (see below).
     if (!fIcmPhyPortResetDone) {
         fIcmPhyPortResetDone = true;
-        icmResetConnectedPhyPorts();
+        if (!ar) {
+            icmResetConnectedPhyPorts();
+        } else {
+            setProperty("Stage2_ICM_PhyPortReset", "deferred_ar");
+        }
     }
     if (!icmDriverReady()) {
         // Even if this attempt failed, let the one-shot rescan retry once the
@@ -1468,6 +1692,29 @@ bool OpenUSB4::icmInit() {
         if (cfgRead(0, kUSB4SpaceSwitch, 0, 0, 1, &tmp, 100)) {
             setProperty("Stage2_ICM_RootSwitch", "readable");
             LOG("ICM: root switch config space accessible (sw0=0x%08x)", tmp);
+            // Linux icm_firmware_init() -> icm_reset_phy_port() on Alpine
+            // Ridge: with a cable attached at power-on, firmware has already
+            // trained the link and built an approved pre-boot XDomain before
+            // our RX ring was live. Its XDOMAIN_CONNECTED carries
+            // APPROVED/REJECTED and no TBIP packet (LOGIN or LOGOUT) is
+            // routable. Toggle PHY_PORT_CS1_LINK_DISABLE over the control ring
+            // (same TB_CFG_PORT registers Linux accesses via pcie2cio) to
+            // force a full DEVICE_CONNECTED -> XDOMAIN_CONNECTED cycle, drop
+            // stale queued events, and re-handshake. Hotplug (ports not UP)
+            // and Tiger Lake are untouched.
+            if (ar) {
+                icmResetConnectedPhyPorts();
+                if (fColdBootPretrainedLink) {
+                    fDeferredIcmTail = fDeferredIcmHead;
+                    bzero(fDeferredIcmQueueLen, sizeof(fDeferredIcmQueueLen));
+                    (void)drainRxRing();
+                    bool reReady = icmDriverReady();
+                    setProperty("Stage2_ICM_AR_RetrainReady",
+                                reReady ? "ok" : "timeout");
+                } else {
+                    setProperty("Stage2_AR_Reset", "no_pretrained_link");
+                }
+            }
             // Linux icm_rescan_work(): one-shot re-handshake on the first boot
             // settle tick so a boot-time XDOMAIN event emitted before our RX
             // ring was live is re-reported by the firmware.
@@ -1503,23 +1750,32 @@ void OpenUSB4::dispatchDeferredIcmEvent() {
     }
 }
 
-// Linux icm_tr_approve_switch(): ICM_APPROVE_DEVICE (code=0x04), payload is
-// struct icm_tr_pkg_approve_device (32 bytes). Fields are host-order here;
-// icmRequest() performs the wire dword swap like Linux tb_ctl_tx().
+// Linux icm_fr_approve_switch() / icm_tr_approve_switch(): ICM_APPROVE_DEVICE (code=0x04).
+// Alpine Ridge uses struct icm_fr_pkg_approve_device (24 bytes: uuid + connection_key/id);
+// Tiger Lake+ uses struct icm_tr_pkg_approve_device (32 bytes: uuid + route_hi/lo + id).
+// Fields are host-order here; icmRequest() performs the wire dword swap like Linux tb_ctl_tx().
 bool OpenUSB4::icmApproveDevice(const uint8_t *hostUuid, uint32_t routeHi,
-                                uint32_t routeLo, uint8_t connectionId) {
+                                uint32_t routeLo, uint8_t connectionId,
+                                uint8_t connectionKey) {
     uint8_t req[32] = {0};
+    uint32_t reqLen = 32;
     req[0] = USB4_ICM_APPROVE_DEVICE;
     if (hostUuid) {
         memcpy(req + 4, hostUuid, 16);
     }
-    memcpy(req + 20, &routeHi, 4);
-    memcpy(req + 24, &routeLo, 4);
-    req[28] = connectionId;
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        req[20] = connectionKey;
+        req[21] = connectionId;
+        reqLen = 24;
+    } else {
+        memcpy(req + 20, &routeHi, 4);
+        memcpy(req + 24, &routeLo, 4);
+        req[28] = connectionId;
+    }
 
     uint8_t resp[32] = {0};
     uint32_t respLen = 0;
-    if (!icmRequest(req, sizeof(req), resp, sizeof(resp), &respLen,
+    if (!icmRequest(req, reqLen, resp, sizeof(resp), &respLen,
                     USB4_ICM_APPROVE_DEVICE, 10000)) {
         return false;
     }
@@ -1546,33 +1802,57 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
     setProperty("Stage2_LastICMEvent", info);
     LOG("ICM EVENT: %s", info);
 
-    if (code == USB4_ICM_EVENT_DEVICE_CONNECTED && wordCount >= 8) {
-        // struct icm_tr_event_device_connected (host byte order):
-        // hdr[4], ep_uuid[16], route_hi[4], route_lo[4], connection_id[1],
-        // reserved[1], link_info[2], ep_name[220]
+    if (code == USB4_ICM_EVENT_DEVICE_CONNECTED &&
+        wordCount >= (fIcmOps == kUSB4IcmOpsAlpineRidge ? 6U : 8U)) {
+        // struct icm_fr_event_device_connected (host byte order, Alpine Ridge):
+        //   hdr[4], ep_uuid[16], connection_key[1], connection_id[1], link_info[2], ep_name[220]
+        // struct icm_tr_event_device_connected (Tiger Lake+):
+        //   hdr[4], ep_uuid[16], route_hi[4], route_lo[4], connection_id[1],
+        //   reserved[1], link_info[2], ep_name[220]
         const uint32_t *w = hostWords;
         const uint8_t *uuid = reinterpret_cast<const uint8_t *>(&w[1]);
-        uint32_t routeHi = w[5];
-        uint32_t routeLo = w[6];
-        uint8_t connectionId = static_cast<uint8_t>(w[7] & 0xffU);
-        uint16_t linkInfo = static_cast<uint16_t>((w[7] >> 16) & 0xffffU);
-        char ev[128];
+        uint32_t routeHi = 0, routeLo = 0;
+        uint8_t connectionId = 0, connectionKey = 0;
+        uint16_t linkInfo = 0;
+        if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+            connectionKey = static_cast<uint8_t>(w[5] & 0xffU);
+            connectionId  = static_cast<uint8_t>((w[5] >> 8) & 0xffU);
+            linkInfo      = static_cast<uint16_t>((w[5] >> 16) & 0xffffU);
+        } else {
+            routeHi = w[5];
+            routeLo = w[6];
+            connectionId = static_cast<uint8_t>(w[7] & 0xffU);
+            linkInfo     = static_cast<uint16_t>((w[7] >> 16) & 0xffffU);
+        }
+        char ev[160];
         snprintf(ev, sizeof(ev),
-                 "connect route=0x%08x%08x conn=%u link=0x%04x approved=%u",
-                 routeHi, routeLo, connectionId, linkInfo,
-                 (linkInfo & USB4_ICM_LINK_INFO_APPROVED) ? 1 : 0);
+                 "connect route=0x%08x%08x conn=%u key=%u link=0x%04x approved=%u speed=%u dual=%u",
+                 routeHi, routeLo, connectionId, connectionKey, linkInfo,
+                 (linkInfo & USB4_ICM_LINK_INFO_APPROVED) ? 1 : 0,
+                 (flags & USB4_ICM_FLAGS_SPEED_GEN3) ? 3 : 2,
+                 (flags & USB4_ICM_FLAGS_DUAL_LANE) ? 1 : 0);
         setProperty("Stage2_ICM_LastConnect", ev);
         LOG("ICM: %s", ev);
 
         if (!(linkInfo & USB4_ICM_LINK_INFO_APPROVED)) {
-            (void)icmApproveDevice(uuid, routeHi, routeLo, connectionId);
+            (void)icmApproveDevice(uuid, routeHi, routeLo, connectionId, connectionKey);
         }
         // ICM firmware owns link/tunnel setup; SW CM probe path is not used here.
-    } else if (code == USB4_ICM_EVENT_DEVICE_DISCONNECTED && wordCount >= 3) {
-        uint32_t routeHi = hostWords[1];
-        uint32_t routeLo = hostWords[2];
+    } else if (code == USB4_ICM_EVENT_DEVICE_DISCONNECTED &&
+               wordCount >= (fIcmOps == kUSB4IcmOpsAlpineRidge ? 2U : 3U)) {
         char ev[96];
-        snprintf(ev, sizeof(ev), "disconnect route=0x%08x%08x", routeHi, routeLo);
+        if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+            // struct icm_fr_event_device_disconnected: hdr[4], reserved[2], link_info[2]
+            uint16_t linkInfo = static_cast<uint16_t>((hostWords[1] >> 16) & 0xffffU);
+            snprintf(ev, sizeof(ev), "disconnect ar link=0x%04x", linkInfo);
+            // PCI reconfiguration during hotplug may re-add IOPCIEjectable;
+            // clear it again before the next unplug triggers a tunnel eject.
+            (void)clearArPciEjectableChain(fPCIDevice);
+        } else {
+            uint32_t routeHi = hostWords[1];
+            uint32_t routeLo = hostWords[2];
+            snprintf(ev, sizeof(ev), "disconnect route=0x%08x%08x", routeHi, routeLo);
+        }
         setProperty("Stage2_ICM_LastDisconnect", ev);
         LOG("ICM: %s", ev);
     } else if (code == USB4_ICM_EVENT_RTD3_VETO && wordCount >= 2) {
@@ -1601,6 +1881,20 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                  remoteUuid[12], remoteUuid[13], remoteUuid[14], remoteUuid[15]);
         setProperty("Stage2_ICM_LastXDomainConnect", ev);
         LOG("ICM: %s", ev);
+        fXdLinkInfo = linkInfo;
+        // On a cold boot with the cable already attached, Alpine Ridge firmware
+        // has already authorized the XDomain before our driver loaded and
+        // re-emits XDOMAIN_CONNECTED with APPROVED/REJECTED set (link=0x0301)
+        // after ICM_DRIVER_READY. The peer still holds its pre-boot TBIP login
+        // state and ignores our LOGIN_REQUESTs, so arm the existing TBIP_LOGOUT
+        // + login-kick recovery. ICL/TGL reaches this through
+        // icmResetConnectedPhyPorts(); AR skips that (no upstream PCIe2CIO
+        // mailbox), so detect the pre-trained link from link_info instead.
+        if (fIcmOps == kUSB4IcmOpsAlpineRidge &&
+            (linkInfo & (USB4_ICM_LINK_INFO_APPROVED | USB4_ICM_LINK_INFO_REJECTED))) {
+            fColdBootPretrainedLink = true;
+            setProperty("Stage2_ICM_ColdBootPretrained", "yes_ar_xdomain");
+        }
         uint64_t route = (static_cast<uint64_t>(localRouteHi) << 32) | localRouteLo;
         xdomainOnConnect(localUuid, remoteUuid, route);
         // Linux icm_tr_xdomain_connected(): remote_uuid is provided, so
@@ -2719,11 +3013,18 @@ void OpenUSB4::tearDownDownstreamPCIe(USB4PortSlot *slot) {
     LOG("tearDownDownstreamPCIe: Port %02u PCIe tunnel torn down", slot->lane0Port);
 }
 
-static void detachAndReleaseTbNode(IOService *node, IOService *parent) {
+static void detachAndReleaseTbNode(IOService *node, IOService *parent,
+                                   bool doTerminate = true) {
     if (!node) {
         return;
     }
-    node->terminate(kIOServiceRequired);
+    // Calling terminate() synchronously while our own provider is being
+    // removed can deadlock the PCI hotplug teardown chain (IOService::stop()
+    // runs under IOPCIFamily's termination lock). Detaching is sufficient on
+    // the device-removal path: IOKit cascades termination of attached clients.
+    if (doTerminate) {
+        node->terminate(kIOServiceRequired);
+    }
     if (parent) {
         node->detach(parent);
     }
@@ -2742,8 +3043,10 @@ uint64_t OpenUSB4::readRouterUID(uint64_t route, uint16_t vid, uint16_t did, boo
         }
     }
     if (route == 0 && fPCIDevice) {
-        uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
-        uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+        uint32_t c10 = (fIcmOps == kUSB4IcmOpsIcl)
+                     ? fPCIDevice->configRead32(NHI_CFG_VS_CAP_10) : 0;
+        uint32_t c11 = (fIcmOps == kUSB4IcmOpsIcl)
+                     ? fPCIDevice->configRead32(NHI_CFG_VS_CAP_11) : 0;
         uint64_t uid = (static_cast<uint64_t>(c11) << 32) | c10;
         if (uid != 0 && uid != 0xffffffffffffffffULL) {
             return uid;
@@ -2866,7 +3169,8 @@ void OpenUSB4::publishHostTbTopology(uint16_t vid, uint16_t did, uint8_t rev,
             snprintf(pname, sizeof(pname), "IOThunderboltPort@%u", slot->lane0Port);
             p0->setName(pname);
             tbSetPortLinkProperties(p0, slot->lane0Port, 0, slot->receptacleId,
-                                    slot->lane0SupSpeed, slot->lane0SupWidth, 0, 0);
+                                    slot->lane0SupSpeed, slot->lane0SupWidth, 0, 0,
+                                    (fIcmOps == kUSB4IcmOpsAlpineRidge) ? 0x08U : 0);
             slot->hostLane0Node = p0;
         } else {
             OSSafeReleaseNULL(p0);
@@ -2897,7 +3201,8 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
     if (hW0 == 0)   hW0   = 0x01U;
     // Reflect actual negotiated speed/width on the active port
     tbSetPortLinkProperties(slot->hostLane0Node, slot->lane0Port, 0, slot->receptacleId,
-                            hSpd0, hW0, hSpd0, hW0);
+                            hSpd0, hW0, hSpd0, hW0,
+                            (fIcmOps == kUSB4IcmOpsAlpineRidge) ? 0x08U : 0);
 
     // Read Downstream Lane 0 capabilities & live speed/width
     uint32_t dsSupSpd0 = 0x0cU, dsSupW0 = 0x03U, dsCurSpd0 = hSpd0, dsCurW0 = hW0;
@@ -2943,61 +3248,64 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
         (unsigned long long)dsUid, dsCurSpd0, dsCurW0);
 }
 
-void OpenUSB4::removeDownstreamTbNode(USB4PortSlot *slot) {
+void OpenUSB4::removeDownstreamTbNode(USB4PortSlot *slot, bool skipTerminate) {
     if (!slot) {
         return;
     }
     bool hadDs = (slot->dsLinkPortNode != nullptr || slot->dsSwitchNode != nullptr);
+    bool term = !skipTerminate;
 
     if (slot->dsSwPort1Node) {
-        detachAndReleaseTbNode(slot->dsSwPort1Node, slot->dsSwitchNode);
+        detachAndReleaseTbNode(slot->dsSwPort1Node, slot->dsSwitchNode, term);
         slot->dsSwPort1Node = nullptr;
     }
     if (slot->dsSwPort0Node) {
-        detachAndReleaseTbNode(slot->dsSwPort0Node, slot->dsSwitchNode);
+        detachAndReleaseTbNode(slot->dsSwPort0Node, slot->dsSwitchNode, term);
         slot->dsSwPort0Node = nullptr;
     }
     if (slot->dsSwitchNode) {
-        detachAndReleaseTbNode(slot->dsSwitchNode, slot->dsLinkPortNode);
+        detachAndReleaseTbNode(slot->dsSwitchNode, slot->dsLinkPortNode, term);
         slot->dsSwitchNode = nullptr;
     }
     if (slot->dsLinkPortNode) {
-        detachAndReleaseTbNode(slot->dsLinkPortNode, slot->hostLane0Node);
+        detachAndReleaseTbNode(slot->dsLinkPortNode, slot->hostLane0Node, term);
         slot->dsLinkPortNode = nullptr;
     }
 
     // Reset Host Lane 0 back to full supported capability (Up to 40 Gb/s) when disconnected
     if (slot->hostLane0Node) {
         tbSetPortLinkProperties(slot->hostLane0Node, slot->lane0Port, 0, slot->receptacleId,
-                                slot->lane0SupSpeed, slot->lane0SupWidth, 0, 0);
+                                slot->lane0SupSpeed, slot->lane0SupWidth, 0, 0,
+                                (fIcmOps == kUSB4IcmOpsAlpineRidge) ? 0x08U : 0);
     }
     if (hadDs) {
         bumpTbGeneration();
     }
 }
 
-void OpenUSB4::teardownHostTbTopology() {
+void OpenUSB4::teardownHostTbTopology(bool skipTerminate) {
+    bool term = !skipTerminate;
     for (uint8_t i = 0; i < MAX_USB4_PORTS; i++) {
-        removeDownstreamTbNode(&fPorts[i]);
+        removeDownstreamTbNode(&fPorts[i], skipTerminate);
         if (fPorts[i].hostLane1Node) {
-            detachAndReleaseTbNode(fPorts[i].hostLane1Node, fTbRootSwitch);
+            detachAndReleaseTbNode(fPorts[i].hostLane1Node, fTbRootSwitch, term);
             fPorts[i].hostLane1Node = nullptr;
         }
         if (fPorts[i].hostLane0Node) {
-            detachAndReleaseTbNode(fPorts[i].hostLane0Node, fTbRootSwitch);
+            detachAndReleaseTbNode(fPorts[i].hostLane0Node, fTbRootSwitch, term);
             fPorts[i].hostLane0Node = nullptr;
         }
     }
     if (fTbRootSwitch) {
-        detachAndReleaseTbNode(fTbRootSwitch, fTbController);
+        detachAndReleaseTbNode(fTbRootSwitch, fTbController, term);
         fTbRootSwitch = nullptr;
     }
     if (fTbLocalNode) {
-        detachAndReleaseTbNode(fTbLocalNode, this);
+        detachAndReleaseTbNode(fTbLocalNode, this, term);
         fTbLocalNode = nullptr;
     }
     if (fTbController) {
-        detachAndReleaseTbNode(fTbController, this);
+        detachAndReleaseTbNode(fTbController, this, term);
         fTbController = nullptr;
     }
 }
@@ -3518,9 +3826,18 @@ bool OpenUSB4::enumerateHostRouterICM() {
     fHostUpPort = upPort;
     // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
     // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
+    // Alpine Ridge has no ICL VSEC: use Host Router UID (ROUTER_CS_7/8) when readable,
+    // otherwise a stable VID/DID-derived seed. ICM AR XDOMAIN_CONNECTED supplies the
+    // firmware-assigned local_uuid, which overrides this seed on connect.
     if (fPCIDevice) {
-        uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
-        uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+        uint32_t c10 = 0, c11 = 0;
+        if (fIcmOps == kUSB4IcmOpsIcl) {
+            c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
+            c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
+        } else {
+            c10 = (sw[5] != 0 && sw[5] != 0xffffffffU) ? sw[5] : (static_cast<uint32_t>(vid) << 16) | did;
+            c11 = (sw[6] != 0 && sw[6] != 0xffffffffU) ? sw[6] : 0x0001U;
+        }
         memcpy(fSwCmLocalUuid, &c10, 4);
         memcpy(fSwCmLocalUuid + 4, &c11, 4);
         memset(fSwCmLocalUuid + 8, 0xff, 8);
@@ -3666,7 +3983,7 @@ bool OpenUSB4::enumerateHostRouter() {
     fHostUpPort = upPort;
     // Populate deterministic local XDomain UUID from Host Router VS_CAP_10/11
     // (matches Linux icm_icl_set_uuid) so SW CM can reply to XDP UUID_REQUEST immediately.
-    if (fPCIDevice) {
+    if (fPCIDevice && fIcmOps == kUSB4IcmOpsIcl) {
         uint32_t c10 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_10);
         uint32_t c11 = fPCIDevice->configRead32(NHI_CFG_VS_CAP_11);
         memcpy(fSwCmLocalUuid, &c10, 4);
@@ -4249,6 +4566,23 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     // Firmware ICM mode: only drain async ICM events (device/XDomain) and never
     // run the SW CM host-router/lane/DPR state machine.
     if (self->fIcmMode) {
+        // AR subtree enumerates TBL2/TBL3/TBTU slightly after NHI0 starts, so
+        // re-sweep RP05 descendants for a bounded number of ticks to strip
+        // IOPCIEjectable set by IOPCIFamily from PCIe Slot Capabilities.
+        if (self->fArEjectableSweepLeft > 0) {
+            --self->fArEjectableSweepLeft;
+            uint32_t n = clearArPciEjectableTree(self->fPCIDevice);
+            if (n > 0) {
+                uint32_t total = 0;
+                OSNumber *prev = OSDynamicCast(OSNumber,
+                    self->getProperty("Stage1_AR_PciEjectableCleared"));
+                if (prev) {
+                    total = prev->unsigned32BitValue();
+                }
+                self->setProperty("Stage1_AR_PciEjectableCleared",
+                    (uint64_t)(total + n), 32);
+            }
+        }
         if (self->fBootSettling) {
             self->fBootSettling = false;
             self->fBootSettleTicks = 0;
@@ -4382,7 +4716,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.9.65 (always unmask RX IRQ in netPollThunk; fixes RX stall after iperf3 stress)");
+    LOG("start: OpenUSB4 v0.9.65 (+ NUC8 Alpine Ridge ICM support)");
 
     if (!super::start(provider)) {
         return false;
@@ -4403,7 +4737,15 @@ bool OpenUSB4::start(IOService *provider) {
     if (const USB4PlatformEntry *plat = usb4FindPlatformByNhi(
             fPCIDevice->configRead16(kIOPCIConfigVendorID),
             fPCIDevice->configRead16(kIOPCIConfigDeviceID))) {
+        fIcmOps = plat->icmOps;
         setProperty("Stage1_Platform", plat->modelName);
+    }
+    if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+        uint32_t cleared = clearArPciEjectableChain(fPCIDevice)
+                         + clearArPciEjectableTree(fPCIDevice);
+        fArEjectableSweepLeft = 20;
+        setProperty("Stage1_AR_PciEjectableCleared", (uint64_t)cleared, 32);
+        LOG("start: AR removed %u PCI ejectable properties across RP05 subtree", cleared);
     }
     probeMMIO();
     probeACPI();
@@ -4450,12 +4792,16 @@ bool OpenUSB4::start(IOService *provider) {
                 hrOk = enumerateHostRouterICM();
             }
         } else {
-            // Firmware ICM path (e.g. Tiger Lake when ACPI _OSC does not grant native USB4).
-            uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
-            setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
-            if (opMode == NHI_FW_CM_MODE) {
-                bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
-                setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+            // Firmware ICM path (Tiger Lake / NUC8 Alpine Ridge when ACPI _OSC
+            // does not grant native USB4). ICL/TGL keeps the original OPMODE
+            // check here; Alpine Ridge does it inside icmInit() after NVM_AUTH.
+            if (fIcmOps != kUSB4IcmOpsAlpineRidge) {
+                uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
+                setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
+                if (opMode == NHI_FW_CM_MODE) {
+                    bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+                    setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+                }
             }
             if (icmInit()) {
                 LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
@@ -4712,25 +5058,47 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
 
 void OpenUSB4::stop(IOService *provider) {
     LOG("stop: tearing down Stage 6");
+    setProperty("Stage9_Stop", "enter");
 
     PMstop();
+    setProperty("Stage9_Stop", "pmstop");
 
-    tbipStop();
+    // Alpine Ridge hot-unplug: IOPCIFamily may call stop() after the NHI and
+    // its ICM control ring are already gone. Sending LOGOUT / DISCONNECT_XDOMAIN
+    // or synchronously terminating child IOServices here blocks the PCI device
+    // removal chain (the instance stays busy, leaving PXSX -> TBL1 -> NHI0
+    // inactive so re-plugging never re-enumerates). The XDOMAIN_DISCONNECTED
+    // handler has already torn down the paths; only do software cleanup here.
+    bool arStop = (fIcmOps == kUSB4IcmOpsAlpineRidge);
+    if (arStop) {
+        tbipTearDown(false);
+    } else {
+        tbipStop();
+    }
+    setProperty("Stage9_Stop", "tbip");
     OSSafeReleaseNULL(fNetController);
+    setProperty("Stage9_Stop", "netif");
 
     for (uint8_t i = 0; i < fPortCount; i++) {
         if (fPorts[i].tunnelActive) {
-            tearDownDownstreamPCIe(&fPorts[i]);
-            (void)usb4PortReset(&fPorts[i]);
+            if (!arStop) {
+                tearDownDownstreamPCIe(&fPorts[i]);
+                (void)usb4PortReset(&fPorts[i]);
+            } else {
+                fPorts[i].tunnelActive = false;
+                removeDownstreamTbNode(&fPorts[i], true);
+            }
         }
     }
-    teardownHostTbTopology();
+    teardownHostTbTopology(arStop);
+    setProperty("Stage9_Stop", "topology");
     for (uint8_t i = 0; i < MAX_USB4_PORTS; i++) {
         OSSafeReleaseNULL(fPorts[i].trpBridge);
     }
 
     teardownInterrupts();
     stopControlRings();
+    setProperty("Stage9_Stop", "rings");
     // v0.9.60: release the retained TBIP DMA buffers only on driver stop,
     // not on every XDomain disconnect/reconnect.
     tbipReleaseDmaBuffers();
@@ -4747,9 +5115,11 @@ void OpenUSB4::stop(IOService *provider) {
         fPCIDevice->close(this);
         fPCIOpened = false;
     }
+    setProperty("Stage9_Stop", "pci_close");
     fPCIDevice = nullptr;
 
     super::stop(provider);
+    setProperty("Stage9_Stop", "done");
 }
 
 void OpenUSB4::free() {

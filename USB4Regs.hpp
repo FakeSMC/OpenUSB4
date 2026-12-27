@@ -4,50 +4,69 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Intel integrated Thunderbolt 4 / USB4 SW CM NHI & TRP platform table
-// Verified against Linux drivers/thunderbolt/nhi.h, coreboot pci_ids.h, and pci.ids.
+// Intel integrated Thunderbolt 3 / Thunderbolt 4 / USB4 NHI & TRP platform table
+// Verified against Linux drivers/thunderbolt/nhi.h, pci.c, icm.c, coreboot pci_ids.h and pci.ids.
 // Note: 10th Gen Ice Lake (8a17/8a0d) is intentionally excluded because Apple's native
 // IOThunderboltFamily.kext already supports those controllers.
 #define USB4_PCI_VENDOR_INTEL       0x8086
 
+// ICM firmware message/power-management generation (Linux icm_probe()/pci.c):
+// - Alpine Ridge uses FR/AR-style ICM packets (no route in DEVICE_CONNECTED,
+//   24-byte APPROVE_DEVICE with connection_key) and has no ICL VSEC registers.
+// - Ice Lake / Tiger Lake and newer use TR-style ICM packets plus ICL VSEC
+//   (ForcePower / LTR / LC mailbox in PCI config space).
+enum USB4IcmOps : uint8_t {
+    kUSB4IcmOpsIcl          = 0,
+    kUSB4IcmOpsAlpineRidge  = 1,
+};
+
 struct USB4PlatformEntry {
     uint16_t    vendorId;
     uint16_t    nhiDid;       // PCI NHI Device ID
-    uint16_t    trpDid0;      // Paired Thunderbolt PCIe Root Port slot 0 (TRP0 / TRP2)
-    uint16_t    trpDid1;      // Paired Thunderbolt PCIe Root Port slot 1 (TRP1 / TRP3)
+    uint16_t    trpDid0;      // Paired Thunderbolt PCIe Root Port / Bridge slot 0
+    uint16_t    trpDid1;      // Paired Thunderbolt PCIe Root Port / Bridge slot 1
     uint16_t    hrSwitchDid;  // Host Router ROUTER_CS_0 DID (0 if same as nhiDid)
+    uint8_t     icmOps;       // USB4IcmOps
     const char *modelName;    // Human-readable name for logs & System Information
 };
 
 static constexpr USB4PlatformEntry kUSB4PlatformTable[] = {
+    // Intel NUC8 — Alpine Ridge C ICM (Thunderbolt 3, 10 Gb/s per lane)
+    // NUC8i7BEH / i5BEH / i3BEH (Bean Canyon): JHL6340 2C NHI 0x15d9, bridges 0x15da
+    { USB4_PCI_VENDOR_INTEL, 0x15d9, 0x15da, 0x15da, 0x15da, kUSB4IcmOpsAlpineRidge,
+      "NUC8 Bean Canyon Alpine Ridge 2C Thunderbolt 3 Host Router" },
+    // NUC8i7HVK / i7HNK (Hades Canyon): JHL6540 4C NHI 0x15d2, bridges 0x15d3
+    { USB4_PCI_VENDOR_INTEL, 0x15d2, 0x15d3, 0x15d3, 0x15d3, kUSB4IcmOpsAlpineRidge,
+      "NUC8 Hades Canyon Alpine Ridge 4C Thunderbolt 3 Host Router" },
+
     // Tiger Lake (11th Gen)
-    { USB4_PCI_VENDOR_INTEL, 0x9a1b, 0x9a23, 0x9a25, 0x0000, "Tiger Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a1d, 0x9a27, 0x9a29, 0x0000, "Tiger Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a1f, 0x9a2b, 0x9a2d, 0x0000, "Tiger Lake-H USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x9a21, 0x9a2f, 0x9a31, 0x0000, "Tiger Lake-H USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1b, 0x9a23, 0x9a25, 0x0000, kUSB4IcmOpsIcl, "Tiger Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1d, 0x9a27, 0x9a29, 0x0000, kUSB4IcmOpsIcl, "Tiger Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a1f, 0x9a2b, 0x9a2d, 0x0000, kUSB4IcmOpsIcl, "Tiger Lake-H USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x9a21, 0x9a2f, 0x9a31, 0x0000, kUSB4IcmOpsIcl, "Tiger Lake-H USB4 Host Router" },
 
     // Alder Lake (12th Gen) — verified on i7-12700H (0x463e)
-    { USB4_PCI_VENDOR_INTEL, 0x463e, 0x466e, 0x463f, 0x0000, "Alder Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x466d, 0x462f, 0x461f, 0x0000, "Alder Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x463e, 0x466e, 0x463f, 0x0000, kUSB4IcmOpsIcl, "Alder Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x466d, 0x462f, 0x461f, 0x0000, kUSB4IcmOpsIcl, "Alder Lake USB4 Host Router" },
 
     // Raptor Lake (13th/14th Gen)
-    { USB4_PCI_VENDOR_INTEL, 0xa73e, 0xa76e, 0xa73f, 0x0000, "Raptor Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xa76d, 0xa72f, 0xa71f, 0x0000, "Raptor Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa73e, 0xa76e, 0xa73f, 0x0000, kUSB4IcmOpsIcl, "Raptor Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa76d, 0xa72f, 0xa71f, 0x0000, kUSB4IcmOpsIcl, "Raptor Lake USB4 Host Router" },
 
     // Meteor Lake / Arrow Lake-S/H (shared IOE tile) — verified on Z890 Core Ultra 7 265K (0x7ec2)
-    { USB4_PCI_VENDOR_INTEL, 0x7eb2, 0x7eb4, 0x7eb5, 0x0000, "Meteor Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x7ec2, 0x7ec4, 0x7ec5, 0x0000, "Meteor Lake / Arrow Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0x7ec3, 0x7ec6, 0x7ec7, 0x0000, "Meteor Lake / Arrow Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7eb2, 0x7eb4, 0x7eb5, 0x0000, kUSB4IcmOpsIcl, "Meteor Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7ec2, 0x7ec4, 0x7ec5, 0x0000, kUSB4IcmOpsIcl, "Meteor Lake / Arrow Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0x7ec3, 0x7ec6, 0x7ec7, 0x0000, kUSB4IcmOpsIcl, "Meteor Lake / Arrow Lake USB4 Host Router" },
 
     // Lunar Lake-M (Core Ultra 200V) — verified on H3C MegaBook 14 Core Ultra 5 228V (0xa833)
-    { USB4_PCI_VENDOR_INTEL, 0xa833, 0xa84e, 0xa84f, 0xa000, "Lunar Lake USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xa834, 0xa860, 0xa837, 0xa000, "Lunar Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa833, 0xa84e, 0xa84f, 0xa000, kUSB4IcmOpsIcl, "Lunar Lake USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xa834, 0xa860, 0xa837, 0xa000, kUSB4IcmOpsIcl, "Lunar Lake USB4 Host Router" },
 
     // Panther Lake (Core Ultra Series 3)
-    { USB4_PCI_VENDOR_INTEL, 0xe333, 0xe34e, 0xe34f, 0x0000, "Panther Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe334, 0xe360, 0xe337, 0x0000, "Panther Lake-M USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe433, 0xe44e, 0xe44f, 0x0000, "Panther Lake-P USB4 Host Router" },
-    { USB4_PCI_VENDOR_INTEL, 0xe434, 0xe460, 0xe437, 0x0000, "Panther Lake-P USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe333, 0xe34e, 0xe34f, 0x0000, kUSB4IcmOpsIcl, "Panther Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe334, 0xe360, 0xe337, 0x0000, kUSB4IcmOpsIcl, "Panther Lake-M USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe433, 0xe44e, 0xe44f, 0x0000, kUSB4IcmOpsIcl, "Panther Lake-P USB4 Host Router" },
+    { USB4_PCI_VENDOR_INTEL, 0xe434, 0xe460, 0xe437, 0x0000, kUSB4IcmOpsIcl, "Panther Lake-P USB4 Host Router" },
 };
 
 static inline const USB4PlatformEntry *usb4FindPlatformByNhi(uint16_t vendorId, uint16_t nhiDid) {
@@ -136,8 +155,23 @@ static inline const char *usb4LookupHostRouterName(uint16_t vendorId, uint16_t s
 #define NHI_REG_INMAIL_CMD_MASK     0x000000ffU
 #define NHI_REG_DMA_MISC_INT_AUTO_CLEAR (1U << 2)
 
+// Alpine Ridge (NUC8) OEM DSDT \_GPE.OSUP mailbox in NHI BAR0 MMIO.
+// Matches \_GPE.OSUP(Arg0 = MMTB(), Arg1 = 0) which writes DP2T=0x0D and
+// polls DT2P bit0; DT2P == 0xFFFFFFFF is the default cloaked value after
+// TBFP force power, before the OSUP handshake exposes PCI VID/DID.
+#define NHI_AR_REG_DT2P             0x00000548U
+#define NHI_AR_REG_DP2T             0x0000054cU
+#define NHI_AR_DP2T_OSUP            0x0dU
+#define NHI_AR_DP2T_CLEAR           0x00U
+#define NHI_AR_DT2P_CLOAKED         0xffffffffU
+#define NHI_AR_DT2P_ACK             (1U << 0)
+#define NHI_AR_OSUP_POLLS           100U
+#define NHI_AR_OSUP_DELAY_MS        50U
+
 // NHI mailbox commands (Linux enum nhi_mailbox_cmd / drivers/thunderbolt/nhi.h)
 #define NHI_MAILBOX_DRV_UNLOADS         0x07U
+#define NHI_MAILBOX_DISCONNECT_PA       0x10U
+#define NHI_MAILBOX_DISCONNECT_PB       0x11U
 #define NHI_MAILBOX_ALLOW_ALL_DEVS      0x23U
 #define NHI_FW_CM_MODE                  3U
 
@@ -364,7 +398,11 @@ enum USB4CfgPkgType : uint8_t {
 #define USB4_ICM_FLAGS_SLEVEL_SHIFT 3U
 #define USB4_ICM_FLAGS_SLEVEL_MASK  0x18U
 #define USB4_ICM_FLAGS_DUAL_LANE    (1U << 5)
+#define USB4_ICM_FLAGS_SPEED_GEN3   (1U << 7)
 #define USB4_ICM_FLAGS_WRITE        (1U << 7)
+#define USB4_ICM_AR_FLAGS_RTD3      (1U << 6)
+#define USB4_ICM_AR_INFO_SLEVEL_MASK        0xfU
+#define USB4_ICM_AR_INFO_BOOT_ACL_SUPPORTED (1U << 13)
 #define USB4_ICM_TR_FLAGS_RTD3      (1U << 6)
 #define USB4_ICM_TR_INFO_SLEVEL_MASK        0x7U
 #define USB4_ICM_TR_INFO_PROTO_VERSION_SHIFT 4U

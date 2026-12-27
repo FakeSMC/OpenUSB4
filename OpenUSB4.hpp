@@ -69,6 +69,7 @@ private:
     bool fPCIOpened;
     uint32_t fHopCount;
     bool fForcePowerAsserted;
+    uint32_t fArEjectableSweepLeft;
     UInt8 fPmCapOffset;
 
     // Control Ring 0 DMA buffers
@@ -95,6 +96,7 @@ private:
     bool     fRingsStarted;
     bool     fUseZeroSof;
     bool     fIcmMode;
+    uint8_t  fIcmOps;         // USB4IcmOps (ICL vs Alpine Ridge)
     bool     fNativeUsb4Granted;
     bool     fNetEnabled;
     bool     fTbipE2eEnabled;
@@ -187,6 +189,7 @@ private:
     uint8_t  fXdLocalUuid[16];
     uint8_t  fXdRemoteUuid[16];
     uint8_t  fXdRootUuid[16];
+    uint16_t fXdLinkInfo;      // ICM XDOMAIN_CONNECTED link/depth (Alpine Ridge)
     uint32_t fLocalMaxHop;
     uint8_t  fXdLocalMac[6];
     uint8_t  fXdPropBlock[1024];
@@ -291,6 +294,7 @@ private:
 
     // Stage 2 & 3: Force power, LTR, ACPI _PS0/_OSC, Control Ring 0, Config Read/Write
     bool assertForcePower(bool enable);
+    bool arOsupHandshake();
     void configureLTR();
     void evalTDM0PS0();
     void evalTDM0PS3();
@@ -320,7 +324,8 @@ private:
     void enqueueIcmEvent(const uint8_t *hostPkt, uint32_t payloadLen);
     bool icmInit();
     bool icmApproveDevice(const uint8_t *hostUuid, uint32_t routeHi,
-                          uint32_t routeLo, uint8_t connectionId);
+                          uint32_t routeLo, uint8_t connectionId,
+                          uint8_t connectionKey = 0);
     void icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount);
     void dispatchDeferredIcmEvent();
     void sendNotifyAck(uint64_t route);
@@ -384,8 +389,8 @@ private:
                                  uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                  uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
                                  uint8_t dsLane1Port, uint8_t dsLane1Cap);
-    void removeDownstreamTbNode(USB4PortSlot *slot);
-    void teardownHostTbTopology();
+    void removeDownstreamTbNode(USB4PortSlot *slot, bool skipTerminate = false);
+    void teardownHostTbTopology(bool skipTerminate = false);
 
     // MSI interrupt handling & event-driven watchdog
     bool installInterruptSources();

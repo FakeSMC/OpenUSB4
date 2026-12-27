@@ -3,3 +3,9 @@ build/
 *.o
 *.dSYM/
 Snipaste_*.png
+
+# Local-only diagnostic dumps, reference downloads, Linux source tree and WorkBuddy data
+.workbuddy/
+AcpiDumpResults/
+linux-tbt/
+references/
