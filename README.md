@@ -41,14 +41,41 @@ Measured on an H3C MegaBook 14 (Lunar Lake Core Ultra 5 228V, macOS 26.7.3, `ASM
 | Generation | NHI PCI IDs (`8086:xxxx`) | Paired TRP IDs | Status |
 | --- | --- | --- | --- |
 | **Lunar Lake-M** (Core Ultra 200V) | `a833`, `a834` | `a84e`, `a84f`, `a860`, `a837` | ✅ Verified (`a833`, macOS 26.7.3) |
-| **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`, `7ec3` | `7ec4`, `7ec5`, `7ec6`, `7ec7` | ✅ Verified (`7ec2`, Z890, macOS 15.8.1) |
-| **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | ✅ Verified (`463e`, i7-12700H, macOS 26.7.3) |
-| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29`, `9a2b`–`9a31` | ✅ Verified (`9a1b`/`9a1d` PR #4; `9a1f` Issue #5, ICM + `bridge0`) |
+| **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`, `7ec3` | `7ec4`, `7ec5`, `7ec6`, `7ec7` | ✅ Verified (`7ec2`, Z890 / B860G, 265K / 270K Plus, macOS 15 & 26) |
+| **Alder Lake** (12th Gen) | `463e`, `466d` | `466e`, `463f`, `462f`, `461f` | ✅ Verified (`463e`, Y9000X / ROG M16 2022, macOS 26) |
+| **Tiger Lake** (11th Gen UP3/UP4/H) | `9a1b`, `9a1d`, `9a1f`, `9a21` | `9a23`–`9a29`, `9a2b`–`9a31` | ✅ Verified (`9a1b`/`9a1d` PR #4; `9a1f` Issue #5; MateBook E / X1C9 / Precision 7560) |
 | **Maple Ridge 4C** (Discrete JHL8540) | `1137` | Firmware ICM (`1136` bridge) | ✅ Verified (ZBook Fury 16 G9 / MSI Z590 / MEG Z690I, macOS 15 & 26, Issue #6) |
 | **Maple Ridge 2C** (Discrete JHL8340) | `1134` | Firmware ICM (`1133` bridge) | 🧪 Built-in (awaiting test) |
 | **Meteor Lake-M** | `7eb2` | `7eb4`, `7eb5` | 🧪 Built-in (awaiting test) |
 | **Raptor Lake** (13th/14th Gen) | `a73e`, `a76d` | `a76e`, `a73f`, `a72f`, `a71f` | 🧪 Built-in (awaiting test) |
 | **Panther Lake-M/P** (Core Ultra Series 3) | `e333`, `e334`, `e433`, `e434` | `e34e`/`e34f`/`e360`/`e337`, `e44e`/`e44f`/`e460`/`e437` | 🧪 Built-in (awaiting test) |
+
+<details>
+<summary><b>Community-verified machines (click to expand)</b></summary>
+
+#### Full peripheral / bridge / sleep-wake verified
+| Machine / Motherboard | CPU / Controller | macOS | Verified Scope |
+| --- | --- | --- | --- |
+| H3C MegaBook 14 | Core Ultra 5 228V (Lunar Lake `a833`) | 26.7.3 | 40 Gb/s NVMe (`1802 MB/s`), hot-plug/swap, cold-boot, S0ix `98–99.9%`, System Info, `bridge0` |
+| ASUS TUF GAMING Z890-PLUS WIFI | Core Ultra 7 265K (Arrow Lake-S `7ec2`) | 15.8.1 | 40 Gb/s TB3 dock (`8086:15ef` XHCI + 2.5G LAN), System Info (PR #2) |
+| Lenovo Legion Y9000X 2022 | i7-12700H (Alder Lake `463e`) | 26.7.3 | 40 Gb/s `ASM2464PD` NVMe, cold-boot / reboot adoption, System Info (Issue #1) |
+| Tiger Lake-UP3 laptop | 11th Gen Tiger Lake (`9a1b`/`9a1d`) | 15.8.2 | ICM + dual-host native `bridge0` (`18.3 Gbps` 64 KB TSO + `TBNET_E2E`), sleep/wake (PR #4) |
+| HP ZBook Fury 16 G9 | i9-12950HX + Maple Ridge (`1137`, no SSDT) | 26.7.3 | 40 Gb/s `TBU405Pro` NVMe, dual-port hot-plug, 4× lid sleep/wake, USB4 DROM, `bridge0` (Issue #6) |
+| MSI Z590-A Pro + MSI TB4 AIC | i9-10900K + Maple Ridge (`1137`) | 26.7.4 | Dual-port 40 Gb/s NVMe, USB4 DROM names/rev, DP-in 2K 144Hz, `bridge0` |
+| MSI MEG Z690I UNIFY | i9-13900K + Maple Ridge (`1137`) | 15.8.3 | 40 Gb/s `TB3DOCK2DPPD` hot-plug, System Info, `bridge0` (Issue #6) |
+
+#### Controller bring-up & System Info / `bridge0` verified (no external TB peripheral tested yet)
+| Machine / Motherboard | CPU / Controller | macOS | Verified Scope |
+| --- | --- | --- | --- |
+| Alienware m15 R6 | i7-11800H (Tiger Lake-H `9a1f`) | 15.8.4 | ICM handshake, System Info, native `bridge0` (Issue #5) |
+| ASUS ROG B860-G Strix | 15th Gen Arrow Lake-S (`7ec2`) | 26 | Dual-port 40 Gb/s bus + hardware UID in System Info (PCBeta) |
+| ASUS PRIME Z890-A | Core Ultra 7 270K Plus (Arrow Lake Refresh `7ec2`) | 26.7.5 | Dual-port 40 Gb/s bus + hardware UID in System Info (PCBeta) |
+| ASUS ROG Zephyrus M16 2022 | 12th Gen Alder Lake (`463e`) | 26 | Dual-port 40 Gb/s bus in System Info + native `bridge0` (PCBeta) |
+| Huawei MateBook E 2022 | 11th Gen Tiger Lake | — | Dual-port 40 Gb/s bus in System Info + native `bridge0` (PCBeta) |
+| Lenovo ThinkPad X1 Carbon Gen 9 | i5-1135G7 (Tiger Lake-U, dual NHI) | — | Dual Thunderbolt/USB4 buses (`Bus 0` & `Bus 1`) in System Info (PCBeta) |
+| Dell Precision 7560 | 11th Gen Tiger Lake-H | — | Dual-port 40 Gb/s bus + hardware UID in System Info (PCBeta) |
+
+</details>
 
 Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple's native `IOThunderboltFamily.kext` already handles it) and **legacy discrete controllers** (Alpine Ridge, Titan Ridge).
 

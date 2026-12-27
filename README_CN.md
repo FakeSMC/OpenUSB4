@@ -41,14 +41,41 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器及独立 Intel Maple Ri
 | 平台代际 | NHI PCI ID（`8086:xxxx`） | 对应雷电根端口（TRP） | 验证状态 |
 | --- | --- | --- | --- |
 | **Lunar Lake-M**（酷睿 Ultra 200V） | `a833`、`a834` | `a84e`、`a84f`、`a860`、`a837` | ✅ 已实机验证（`a833`，macOS 26.7.3） |
-| **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`、`7ec3` | `7ec4`、`7ec5`、`7ec6`、`7ec7` | ✅ 已实机验证（`7ec2`，Z890，macOS 15.8.1） |
-| **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，i7-12700H，macOS 26.7.3） |
-| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29`、`9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d` PR #4；`9a1f` Issue #5，ICM + `bridge0`） |
+| **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`、`7ec3` | `7ec4`、`7ec5`、`7ec6`、`7ec7` | ✅ 已实机验证（`7ec2`，Z890 / B860G，265K / 270K Plus，macOS 15 & 26） |
+| **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，Y9000X / 幻 16 2022，macOS 26） |
+| **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29`、`9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d` PR #4；`9a1f` Issue #5；MateBook E / X1C9 / Precision 7560） |
 | **Maple Ridge 4C**（独立 JHL8540） | `1137` | 固件 ICM（`1136` 桥） | ✅ 已实机验证（ZBook Fury 16 G9 / MSI Z590 / MEG Z690I，macOS 15 & 26，Issue #6） |
 | **Maple Ridge 2C**（独立 JHL8340） | `1134` | 固件 ICM（`1133` 桥） | 🧪 已内置（待实机反馈） |
 | **Meteor Lake-M** | `7eb2` | `7eb4`、`7eb5` | 🧪 已内置（待实机反馈） |
 | **Raptor Lake**（13/14 代） | `a73e`、`a76d` | `a76e`、`a73f`、`a72f`、`a71f` | 🧪 已内置（待实机反馈） |
 | **Panther Lake-M/P**（酷睿 Ultra 3 代） | `e333`、`e334`、`e433`、`e434` | `e34e`/`e34f`/`e360`/`e337`、`e44e`/`e44f`/`e460`/`e437` | 🧪 已内置（待实机反馈） |
+
+<details>
+<summary><b>社区已验证机型清单（点击展开）</b></summary>
+
+#### 完整外设 / 网桥 / 睡眠唤醒实测通过
+| 机型 / 主板 | CPU / 控制器 | macOS | 实测范围 |
+| --- | --- | --- | --- |
+| H3C MegaBook 14 | 酷睿 Ultra 5 228V（Lunar Lake `a833`） | 26.7.3 | 40 Gb/s NVMe（`1802 MB/s`）、双口热插拔/换口、冷启免拔插、S0ix `98–99.9%`、系统信息、`bridge0` |
+| 华硕 TUF GAMING Z890-PLUS WIFI | 酷睿 Ultra 7 265K（Arrow Lake-S `7ec2`） | 15.8.1 | 40 Gb/s 雷电 3 扩展坞（`8086:15ef` XHCI + 2.5G 网卡）、系统信息（PR #2） |
+| 联想拯救者 Y9000X 2022 | i7-12700H（Alder Lake `463e`） | 26.7.3 | 40 Gb/s `ASM2464PD` NVMe、冷启/重启接管、系统信息（Issue #1） |
+| Tiger Lake-UP3 笔记本 | 11 代 Tiger Lake（`9a1b`/`9a1d`） | 15.8.2 | ICM + 双机原生 `bridge0`（`18.3 Gbps` 64 KB TSO + `TBNET_E2E`）、睡眠唤醒（PR #4） |
+| HP ZBook Fury 16 G9 | i9-12950HX + 板载 Maple Ridge（`1137`，无 SSDT） | 26.7.3 | 40 Gb/s `TBU405Pro` NVMe、双口热插拔、4 次合盖睡眠唤醒不断盘、USB4 DROM、`bridge0`（Issue #6） |
+| 微星 Z590-A Pro + MSI TB4 扩展卡 | i9-10900K + 独立 Maple Ridge（`1137`） | 26.7.4 | 双口 40 Gb/s NVMe、USB4 DROM 真实型号/修订号、DP-in 2K 144Hz、`bridge0` |
+| 微星 MEG Z690I UNIFY | i9-13900K + 板载 Maple Ridge（`1137`） | 15.8.3 | 40 Gb/s `TB3DOCK2DPPD` 热插拔、系统信息、`bridge0`（Issue #6） |
+
+#### 控制器点亮 & 系统信息 / 雷雳网桥已验证（暂缺外设实测）
+| 机型 / 主板 | CPU / 控制器 | macOS | 实测范围 |
+| --- | --- | --- | --- |
+| 外星人 Alienware m15 R6 | i7-11800H（Tiger Lake-H `9a1f`） | 15.8.4 | ICM 握手、系统信息、原生 `bridge0`（Issue #5） |
+| 华硕 ROG B860-G 小吹雪 | 15 代 Arrow Lake-S（`7ec2`） | 26 | 系统信息双口 40 Gb/s 总线与真实硬件 UID（远景论坛） |
+| 华硕 Z890-A | 酷睿 Ultra 7 270K Plus（Arrow Lake Refresh `7ec2`） | 26.7.5 | 系统信息双口 40 Gb/s 总线与真实硬件 UID（远景论坛） |
+| 华硕 ROG 幻 16 2022 | 12 代 Alder Lake（`463e`） | 26 | 系统信息双口 40 Gb/s 总线 + 原生 `bridge0`（远景论坛） |
+| 华为 MateBook E 2022 | 11 代 Tiger Lake | — | 系统信息双口 40 Gb/s 总线 + 原生 `bridge0`（远景论坛） |
+| 联想 ThinkPad X1 Carbon Gen 9 | i5-1135G7（Tiger Lake-U，双 NHI） | — | 系统信息双雷雳/USB4 总线（`总线 0` & `总线 1`）（远景论坛） |
+| 戴尔 Precision 7560 | 11 代 Tiger Lake-H | — | 系统信息双口 40 Gb/s 总线与真实硬件 UID（远景论坛） |
+
+</details>
 
 暂不支持：**10 代 Ice Lake**（`8a17`/`8a0d`，苹果原生 `IOThunderboltFamily.kext` 已支持，主动排除以免冲突）以及**早期独立雷电芯片**（Alpine Ridge、Titan Ridge）。
 
