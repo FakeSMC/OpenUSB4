@@ -44,13 +44,16 @@ build/TBNetwork.o: TBNetwork.cpp TBNetwork.hpp OpenUSB4.hpp | build
 build/TBReportNodes.o: TBReportNodes.cpp TBReportNodes.hpp USB4Regs.hpp | build
 	clang++ $(CXXFLAGS) -c TBReportNodes.cpp -o $@
 
+build/BridgePrep.o: BridgePrep.cpp BridgePrep.hpp USB4Regs.hpp | build
+	clang++ $(CXXFLAGS) -c BridgePrep.cpp -o $@
+
 build/OpenUSB4_info.o: OpenUSB4_info.c | build
 	clang $(CFLAGS) -c OpenUSB4_info.c -o $@
 
-$(BIN): build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/OpenUSB4_info.o Info.plist
+$(BIN): build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/BridgePrep.o build/OpenUSB4_info.o Info.plist
 	mkdir -p $(KEXT)/Contents/MacOS
 	cp Info.plist $(KEXT)/Contents/Info.plist
-	clang++ $(LDFLAGS) build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/OpenUSB4_info.o -o $(BIN)
+	clang++ $(LDFLAGS) build/OpenUSB4.o build/XDomain.o build/TBNetwork.o build/TBReportNodes.o build/BridgePrep.o build/OpenUSB4_info.o -o $(BIN)
 	@echo "Built $(KEXT) successfully."
 
 check: $(BIN)
