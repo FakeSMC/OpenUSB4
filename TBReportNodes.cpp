@@ -140,10 +140,10 @@ const char *tbLookupModelName(uint16_t vid, uint16_t did) {
     if (const char *hostName = usb4LookupHostRouterName(vid, did)) {
         return hostName;
     }
-    if (vid == 0x8086 && did == 0x1133) {
+    if ((vid == 0x8086 || vid == 0x8087) && did == 0x1133) {
         return "Intel Maple Ridge 2C USB4 Host Router";
     }
-    if (vid == 0x8086 && did == 0x1136) {
+    if ((vid == 0x8086 || vid == 0x8087) && did == 0x1136) {
         return "Intel Maple Ridge 4C USB4 Host Router";
     }
     if ((vid == 0x174c || vid == 0x1b21) && (did == 0x2463 || did == 0x2464)) {

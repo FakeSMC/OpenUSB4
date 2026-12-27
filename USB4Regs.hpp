@@ -390,6 +390,16 @@ enum USB4CfgPkgType : uint8_t {
 #define USB4_EP_NAME_MODEL          0x02U
 #define USB4_EP_NAME_INTEL_VSS      0x10U
 
+// USB4 Router Operations via ICM_USB4_SWITCH_OP (Linux drivers/thunderbolt/usb4.c & tb_regs.h)
+#define USB4_SWITCH_OP_DROM_READ    0x0024U
+#define USB4_DROM_ADDRESS_SHIFT     2U
+#define USB4_DROM_ADDRESS_MASK      0x00007ffcU
+#define USB4_DROM_SIZE_SHIFT        15U
+#define USB4_DROM_SIZE_MASK         0x000f8000U
+#define USB4_DROM_DATA_START        13U
+#define USB4_DROM_HEADER_SIZE_V1    22U
+#define USB4_DROM_HEADER_SIZE_V3    16U
+
 // USB4 Configuration Spaces (enum tb_cfg_space)
 enum USB4CfgSpace : uint8_t {
     kUSB4SpaceHops      = 0,
