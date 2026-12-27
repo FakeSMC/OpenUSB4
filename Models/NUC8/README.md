@@ -44,13 +44,23 @@ The JHL6340/6540 on NUC8 is **Alpine Ridge 2C/4C ICM**, architecturally differen
 
 | File | Size | Purpose |
 | --- | --- | --- |
-| `SSDT-NUC8-TBT-ForcePower.aml` | 500 B | **Core patch**. Defines the sole `RP05._INI`: `If(TBTS==One){ TBFP(One,One); Sleep(0x64); Acquire(OSUM); _GPE.TINI(Zero,RPS0,RPT0,Zero); Release(OSUM) }`, then `If(PRES())` preserves OEM `LTRZ/LMSL/LNSL/PINI` initialization; also changes `PXSX._RMV` to `Return(Zero)`. TableID `NUC8TBFP`, checksum `0x00`, SHA256 `d02b68d2ad9b98b41d0f06f7fe2da256726597a2f83506bc4d1249c2e51d7395`. |
+| `SSDT-NUC8-TBT-ForcePower.aml` | 569 B | **Core patch (macOS only)**. Defines the sole `RP05._INI`; on Darwin it runs `If(TBTS==One){ TBFP(One,One); Sleep(0x64); Acquire(OSUM); _GPE.TINI(Zero,RPS0,RPT0,Zero); Release(OSUM) }` then `If(PRES())` to preserve OEM `LTRZ/LMSL/LNSL/PINI`, and sets `PXSX._RMV → Zero`. On non-Darwin it calls the renamed OEM `XINI()` and returns OEM `PXSX._RMV = One`. TableID `NUC8TBFP`, checksum `0x00`, SHA256 `1f70d40c693e5842b4a28eb391c7807b185a5a40b32b19e71e319f44f3bd52f6`. |
 | `SSDT-NUC8-TBT-ForcePower.dsl` | — | ASL source of the above; references only OEM objects, no hardcoded GPIO/MMIO addresses. Recompiling with `iasl -tc` reproduces the `.aml` SHA256 exactly. |
-| `SSDT-NUC8-TBT.aml` | 1976 B | **Non-hot-plug patch**. Based on OEM `SSDT8 (TBTALPIN)`: adds `_DSM` to `TBL2 / TBL3 / TBTU` (UUID `a0b5b7c6-1318-441c-b0c9-fe695eaf949b` → `"PCIHotplugCapable", Zero`) and `_RMV → Zero` to `TBTU`. Checksum `0x00`, SHA256 `fc752dc0ce379f6cc64a5fce9fc9a7bbb1369c6dee50b586dba7bd161ca16191`. |
+| `SSDT-NUC8-TBT.aml` | 1991 B | **Non-hot-plug patch (macOS only)**. Based on OEM `SSDT8 (TBTALPIN)`: wrapped in `If (_OSI("Darwin"))` so Windows sees the stock OEM table; adds `_DSM` to `TBL2 / TBL3 / TBTU` (UUID `a0b5b7c6-1318-441c-b0c9-fe695eaf949b` → `"PCIHotplugCapable", Zero`) and `_RMV → Zero` to `TBTU`. Checksum `0x00`, SHA256 `d0af967dbb031b0682711066471c9f3904ebe3e209d8f01c6848cc509f72cbd2`. |
 | `SSDT-NUC8-TBT.dsl` | — | ASL source (named `SSDT-NUC8-TBT-NonHotplug.dsl` during development). |
 | `SSDT-NUC8-BC.aml` | 310 B | Pre-existing battery patch (`_NUC8-BC`), unrelated to Thunderbolt; listed only to reproduce the current `ACPI → Add` ordering. SHA256 `0370ad6a6de0823ccec5c174779e30029a1aaaa5f6c62d0610a63166d2acd775`. |
 
 > All DSL files recompile with `iasl -tc <file>.dsl` at 0 errors / 0 warnings. Experimental `SSDT-NUC8-TBT-ForcePower-OFF.aml`, `SSDT-NUC8-GPE69-Probe.aml` and the diagnostic kext have been removed from EFI and must not be deployed.
+
+## macOS-only patches / Windows dual-boot safety
+
+OpenCore's `ACPI → Patch` and `ACPI → Add` have no per-OS switch, so when Windows is booted through OpenCore it also receives the injected tables. All NUC8 Thunderbolt overrides are therefore guarded at the AML level with `_OSI("Darwin")`:
+
+- `SSDT-NUC8-TBT-ForcePower`: `RP05._INI` runs the `TBFP + TINI/OSUP` force-power path and LTR init only when `_OSI("Darwin")` is true. The DSDT binary patch renaming OEM `RP05._INI → XINI` is unconditional, so on non-Darwin `_INI` forwards to `XINI()` — executing the exact OEM `_INI` body. `PXSX._RMV` returns `Zero` on Darwin and the OEM value `One` otherwise.
+- `SSDT-NUC8-TBT`: every named object definition is inside `If (_OSI("Darwin"))`, so Windows defines none of the non-hot-plug `_DSM`/`_RMV` overrides and uses the unmodified OEM `SSDT8 (TBTALPIN)`.
+- `SSDT-NUC8-BC` (battery/power patch) already uses `_OSI("Darwin")` guards throughout.
+
+As a result Windows sees the stock ACPI behavior and no longer fails to boot, while macOS keeps the full verified baseline.
 
 ## BIOS Settings
 

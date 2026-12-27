@@ -44,13 +44,23 @@ NUC8 的 JHL6340/6540 是 **Alpine Ridge 2C/4C ICM**，与 Tiger Lake 及后续�
 
 | 文件 | 大小 | 作用 |
 | --- | --- | --- |
-| `SSDT-NUC8-TBT-ForcePower.aml` | 500 B | **核心补丁**。定义唯一的 `RP05._INI`：`If(TBTS==One){ TBFP(One,One); Sleep(0x64); Acquire(OSUM); _GPE.TINI(Zero,RPS0,RPT0,Zero); Release(OSUM) }`，随后 `If(PRES())` 保留 OEM 的 `LTRZ/LMSL/LNSL/PINI` 初始化；并把 `PXSX._RMV` 改为 `Return(Zero)`。TableID `NUC8TBFP`，checksum `0x00`，SHA256 `d02b68d2ad9b98b41d0f06f7fe2da256726597a2f83506bc4d1249c2e51d7395`。 |
+| `SSDT-NUC8-TBT-ForcePower.aml` | 569 B | **核心补丁（仅 macOS）**。定义唯一的 `RP05._INI`：Darwin 下执行 `If(TBTS==One){ TBFP(One,One); Sleep(0x64); Acquire(OSUM); _GPE.TINI(Zero,RPS0,RPT0,Zero); Release(OSUM) }`，随后 `If(PRES())` 保留 OEM 的 `LTRZ/LMSL/LNSL/PINI` 初始化，并把 `PXSX._RMV` 改为 `Return(Zero)`；非 Darwin 下调用改名后的 OEM `XINI()`，且 `PXSX._RMV` 返回 OEM 原值 `One`。TableID `NUC8TBFP`，checksum `0x00`，SHA256 `1f70d40c693e5842b4a28eb391c7807b185a5a40b32b19e71e319f44f3bd52f6`。 |
 | `SSDT-NUC8-TBT-ForcePower.dsl` | — | 上式 AML 的 ASL 源码，仅引用 OEM 对象，无硬编码 GPIO/MMIO 地址。用 `iasl -tc` 重编译应得到与 `.aml` 完全一致的 SHA256。 |
-| `SSDT-NUC8-TBT.aml` | 1976 B | **非热插拔补丁**。基于 OEM `SSDT8 (TBTALPIN)` 反编译修改：给 `TBL2 / TBL3 / TBTU` 补 `_DSM`（UUID `a0b5b7c6-1318-441c-b0c9-fe695eaf949b` → `"PCIHotplugCapable", Zero`），给 `TBTU` 补 `_RMV → Zero`。checksum `0x00`，SHA256 `fc752dc0ce379f6cc64a5fce9fc9a7bbb1369c6dee50b586dba7bd161ca16191`。 |
+| `SSDT-NUC8-TBT.aml` | 1991 B | **非热插拔补丁（仅 macOS）**。基于 OEM `SSDT8 (TBTALPIN)` 反编译修改，全部对象定义包在 `If (_OSI("Darwin"))` 内，Windows 下完全使用原厂 SSDT8：给 `TBL2 / TBL3 / TBTU` 补 `_DSM`（UUID `a0b5b7c6-1318-441c-b0c9-fe695eaf949b` → `"PCIHotplugCapable", Zero`），给 `TBTU` 补 `_RMV → Zero`。checksum `0x00`，SHA256 `d0af967dbb031b0682711066471c9f3904ebe3e209d8f01c6848cc509f72cbd2`。 |
 | `SSDT-NUC8-TBT.dsl` | — | 对应的 ASL 源码（开发时名 `SSDT-NUC8-TBT-NonHotplug.dsl`）。 |
 | `SSDT-NUC8-BC.aml` | 310 B | 原有电池补丁（`_NUC8-BC`），与雷电无关，列出仅为完整还原当前生效的 `ACPI→Add` 顺序。SHA256 `0370ad6a6de0823ccec5c174779e30029a1aaaa5f6c62d0610a63166d2acd775`。 |
 
 > 补丁可在 `iasl -tc <file>.dsl` 下 0 error / 0 warning 重编译。实验性的 `SSDT-NUC8-TBT-ForcePower-OFF.aml`、`SSDT-NUC8-GPE69-Probe.aml` 与诊断 kext 均已从 EFI 移除，不应部署。
+
+## 仅应用于 macOS / Windows 双系统兼容
+
+OpenCore 的 `ACPI → Patch` 与 `ACPI → Add` 没有按操作系统开关的机制，因此经 OpenCore 引导 Windows 时同样会注入这些表。NUC8 雷电补丁全部在 AML 层用 `_OSI("Darwin")` 做了隔离：
+
+- `SSDT-NUC8-TBT-ForcePower`：仅当 `_OSI("Darwin")` 为真时，`RP05._INI` 才执行 `TBFP + TINI/OSUP` 强加电链与 LTR 初始化、`PXSX._RMV` 才返回 `Zero`。DSDT 的 `RP05._INI → XINI` 二进制改名是无条件的，因此在非 Darwin 下 `_INI` 会转调 `XINI()`，原封不动执行 OEM `_INI`；`PXSX._RMV` 返回 OEM 原值 `One`。
+- `SSDT-NUC8-TBT`：所有命名对象定义都包在 `If (_OSI("Darwin"))` 中，Windows 下不定义任何非热插拔 `_DSM`/`_RMV` 覆盖，直接使用原厂 `SSDT8 (TBTALPIN)`。
+- `SSDT-NUC8-BC`（电池/电源补丁）本身已全程带 `_OSI("Darwin")` 守卫。
+
+这样 Windows 看到的是原厂 ACPI 行为，可以正常启动；macOS 则保持已验证的完整功能基线。
 
 ## BIOS 设置
 

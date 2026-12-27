@@ -1,68 +1,75 @@
 /*
- * NUC8 (Bean Canyon / Hades Canyon) Alpine Ridge Thunderbolt 3 force-power patch
+ * Intel ACPI Component Architecture
+ * AML/ASL+ Disassembler version 20250807 (64-bit version)
+ * Copyright (c) 2000 - 2025 Intel Corporation
+ * 
+ * Disassembling to symbolic ASL+ operators
  *
- * Purpose:
- *   1) Assert OEM force-power GPIO before RP05/PXSX PCI enumeration via \_SB.TBFP(One, One)
- *      (Windows-only WMTF path in OEM DSDT; never called on Darwin), then run the OEM
- *      TINI -> OSUP mailbox handshake so NHI 8086:15d9 is exposed instead of cloaked.
- *   2) Provide the sole RP05._INI (OEM DSDT _INI is renamed to XINI) while preserving
- *      OEM LTR initialization, and keep PXSX._RMV returning Zero for compatibility.
- *      Note: IOPCIEjectable / "Eject USB controller" is derived from PCIe Slot
- *      Capabilities, not _RMV; OpenUSB4.kext strips those properties at runtime.
+ * Disassembly of /Users/lyndon/Github/OpenUSB4/Models/NUC8/SSDT-NUC8-TBT-ForcePower.aml
  *
- * Reuses OEM DSDT objects exclusively; no hardcoded GPIO/MMIO addresses.
- * OpenCore ACPI.Add: load AFTER SSDT-NUC8-TBT.aml so _RMV override wins.
+ * Original Table Header:
+ *     Signature        "SSDT"
+ *     Length           0x00000239 (569)
+ *     Revision         0x02
+ *     Checksum         0x2E
+ *     OEM ID           "OUSB4"
+ *     OEM Table ID     "NUC8TBFP"
+ *     OEM Revision     0x00000001 (1)
+ *     Compiler ID      "INTL"
+ *     Compiler Version 0x20250807 (539297799)
  */
 DefinitionBlock ("", "SSDT", 2, "OUSB4", "NUC8TBFP", 0x00000001)
 {
-    External (\_SB.TBFP, MethodObj)                     // 2 Arguments
-    External (\_SB.TBTS, FieldUnitObj)
-    External (\_SB.RPS0, FieldUnitObj)
-    External (\_SB.RPT0, FieldUnitObj)
-    External (\_GPE.TINI, MethodObj)                    // 4 Arguments
-    External (\OSUM, MutexObj)
-    External (\LTR5, FieldUnitObj)
-    External (\PML5, FieldUnitObj)
-    External (\PNL5, FieldUnitObj)
-    External (\_SB.PCI0.RP05, DeviceObj)
-    External (\_SB.PCI0.RP05.PXSX, DeviceObj)
-    External (\_SB.PCI0.RP05.LTRZ, IntObj)
-    External (\_SB.PCI0.RP05.LMSL, IntObj)
-    External (\_SB.PCI0.RP05.LNSL, IntObj)
-    External (\_SB.PCI0.RP05.PRES, MethodObj)           // 0 Arguments
-    External (\_SB.PCI0.RP05.PINI, MethodObj)           // 0 Arguments
+    External (_GPE.TINI, MethodObj)    // 4 Arguments
+    External (_SB_.PCI0.RP05, DeviceObj)
+    External (_SB_.PCI0.RP05.LMSL, IntObj)
+    External (_SB_.PCI0.RP05.LNSL, IntObj)
+    External (_SB_.PCI0.RP05.LTRZ, IntObj)
+    External (_SB_.PCI0.RP05.PINI, MethodObj)    // 0 Arguments
+    External (_SB_.PCI0.RP05.PRES, MethodObj)    // 0 Arguments
+    External (_SB_.PCI0.RP05.PXSX, DeviceObj)
+    External (_SB_.PCI0.RP05.XINI, MethodObj)    // 0 Arguments
+    External (_SB_.RPS0, FieldUnitObj)
+    External (_SB_.RPT0, FieldUnitObj)
+    External (_SB_.TBFP, MethodObj)    // 2 Arguments
+    External (_SB_.TBTS, FieldUnitObj)
+    External (LTR5, FieldUnitObj)
+    External (OSUM, MutexObj)
+    External (PML5, FieldUnitObj)
+    External (PNL5, FieldUnitObj)
 
     Scope (\_SB.PCI0.RP05)
     {
         Method (_INI, 0, NotSerialized)  // _INI: Initialize
         {
-            /* Force-power Alpine Ridge before downstream PCI enumeration,
-             * then re-run OEM TINI -> OSUP mailbox handshake now that the
-             * controller is powered (OEM _SB.PCI0._INI ran it too early).
-             * DSDT RP05._INI is renamed to XINI by OpenCore ACPI Patch so
-             * this is the sole _INI definition on RP05. */
-            If ((TBTS == One))
+            If (_OSI ("Darwin"))
             {
-                If (CondRefOf (\_SB.TBFP))
+                If ((TBTS == One))
                 {
-                    \_SB.TBFP (One, One)
-                    Sleep (0x64)
-                    Acquire (OSUM, 0xFFFF)
-                    \_GPE.TINI (Zero, \_SB.RPS0, \_SB.RPT0, Zero)
-                    Release (OSUM)
+                    If (CondRefOf (\_SB.TBFP))
+                    {
+                        \_SB.TBFP (One, One)
+                        Sleep (0x64)
+                        Acquire (OSUM, 0xFFFF)
+                        \_GPE.TINI (Zero, \_SB.RPS0, \_SB.RPT0, Zero)
+                        Release (OSUM)
+                    }
+                }
+
+                If (PRES ())
+                {
+                    LTRZ = LTR5 /* External reference */
+                    LMSL = PML5 /* External reference */
+                    LNSL = PNL5 /* External reference */
+                    If (CondRefOf (PINI))
+                    {
+                        PINI ()
+                    }
                 }
             }
-
-            /* Preserve OEM RP05._INI LTR initialization */
-            If (PRES ())
+            ElseIf (CondRefOf (XINI))
             {
-                LTRZ = LTR5 /* \LTR5 */
-                LMSL = PML5 /* \PML5 */
-                LNSL = PNL5 /* \PNL5 */
-                If (CondRefOf (PINI))
-                {
-                    PINI ()
-                }
+                XINI ()
             }
         }
     }
@@ -73,8 +80,14 @@ DefinitionBlock ("", "SSDT", 2, "OUSB4", "NUC8TBFP", 0x00000001)
         {
             Method (_RMV, 0, NotSerialized)  // _RMV: Removal Status
             {
-                Return (Zero)
+                If (_OSI ("Darwin"))
+                {
+                    Return (Zero)
+                }
+
+                Return (One)
             }
         }
     }
 }
+
