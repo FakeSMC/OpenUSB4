@@ -4802,6 +4802,11 @@ void OpenUSB4::scheduleWatchdog() {
     if (!fPollTimer || fBootSettling) {
         return;
     }
+    if (fIsDiscrete && fIcmMode) {
+        setProperty("Stage5_PowerMode", "discrete_icm_poll");
+        fPollTimer->setTimeoutMS(5000); // 5s discrete ICM read-only topology sync
+        return;
+    }
     bool anyActive = false;
     for (uint8_t i = 0; i < fPortCount; i++) {
         if (fPorts[i].tunnelActive || fPorts[i].xdomainActive) {
@@ -4981,10 +4986,7 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         return;
     }
     bool diagWasDirty = self->fLinkDiagDirty;
-    if (self->fLinkDiagDirty) {
-        self->fLinkDiagDirty = false;
-        self->publishLinkDiagnostics("Event");
-    }
+    self->fLinkDiagDirty = false;
     if (self->fIcmMode) {
         // Firmware ICM owns link/tunnel bring-up; skip the SW CM probe/tunnel state machine,
         // and only run read-only downstream reporting/enrichment for System Information.
@@ -4996,7 +4998,7 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                 break;
             }
         }
-        if (anyIcmDs || (self->fIsDiscrete && diagWasDirty)) {
+        if (diagWasDirty || anyIcmDs) {
             self->setRx0InterruptMask(false);
             if (self->fIsDiscrete && diagWasDirty) {
                 self->icmReportDownstream("Event");
@@ -5007,17 +5009,23 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                     self->enrichIcmDownstreamTbNode(&self->fPorts[i]);
                 }
             }
+            if (diagWasDirty) {
+                self->publishLinkDiagnostics("Event");
+            }
             self->setRx0InterruptMask(true);
         }
         return;
     }
-    if (self->fPendingProbeMask == 0) {
+    if (self->fPendingProbeMask == 0 && !diagWasDirty) {
         return;
     }
     uint32_t probeMask = self->fPendingProbeMask;
     self->fPendingProbeMask = 0;
 
     self->setRx0InterruptMask(false);
+    if (diagWasDirty) {
+        self->publishLinkDiagnostics("Event");
+    }
 
     bool needTrainingRetry = false;
     for (uint8_t i = 0; i < self->fPortCount; i++) {
@@ -5238,7 +5246,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.9.0 (feat/maple-ridge discrete ICM + downstream TB reporting)");
+    LOG("start: OpenUSB4 v0.10.0");
 
     if (!super::start(provider)) {
         return false;
@@ -5349,7 +5357,9 @@ bool OpenUSB4::start(IOService *provider) {
             setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
             if (opMode == NHI_FW_CM_MODE) {
                 bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
-                setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+                uint32_t inmail = readMMIO32(NHI_REG_INMAIL_CMD);
+                setProperty("Stage2_Mailbox_AllowAll",
+                            mbOk ? "ok" : ((inmail & NHI_REG_INMAIL_ERROR) ? "fw_err" : "timeout"));
             }
             if (icmInit()) {
                 LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
@@ -5561,7 +5571,9 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
             if (opMode == NHI_FW_CM_MODE) {
                 bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
-                setProperty("Stage2_Mailbox_AllowAll", mbOk ? "ok" : "timeout");
+                uint32_t inmail = readMMIO32(NHI_REG_INMAIL_CMD);
+                setProperty("Stage2_Mailbox_AllowAll",
+                            mbOk ? "ok" : ((inmail & NHI_REG_INMAIL_ERROR) ? "fw_err" : "timeout"));
             }
         } else {
             evalTDM0PS0();

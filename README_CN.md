@@ -1,6 +1,6 @@
 <h1 align="center">OpenUSB4</h1>
 
-<p align="center"><b>Intel 集成雷电 4 / USB4 的 macOS 原生驱动</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe 隧道 · 原生雷雳网桥 · S0ix 深度休眠 · Intel 11 代至酷睿 Ultra</p>
+<p align="center"><b>Intel 集成 &amp; 独立 Maple Ridge 雷电 4 / USB4 的 macOS 原生驱动</b><br>macOS 15 Sequoia &amp; 26 Tahoe · 40 Gb/s PCIe 隧道 · 原生雷雳网桥 · S0ix 深度休眠 · Intel 11 代至酷睿 Ultra + JHL8540/JHL8340</p>
 
 <p align="center"><a href="https://github.com/yuanshuai2017/OpenUSB4/releases/latest"><img src="https://img.shields.io/github/v/release/yuanshuai2017/OpenUSB4?label=release"></a> <img src="https://img.shields.io/badge/macOS-15%20%26%2026-blue"> <img src="https://img.shields.io/badge/arch-x86__64-lightgrey"> <img src="https://img.shields.io/badge/license-BSD--3--Clause-green"></p>
 
@@ -10,7 +10,7 @@
 
 ---
 
-OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器的 macOS 原生内核驱动，同时支持软件连接管理器（SW CM）与固件 ICM 模式。无需修改 DSDT 或 `SSDT-XOSI`，自动接管控制权、建立 40 Gb/s 双通道 PCIe 隧道、在「系统信息」原生显示雷雳总线，并自动注册原生「雷雳网桥 (`bridge0`)」。
+OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器及独立 Intel Maple Ridge（`JHL8540` / `JHL8340`）控制器的 macOS 原生内核驱动，同时支持软件连接管理器（SW CM）与固件 ICM 模式。在集成平台上无需修改 DSDT 或 `SSDT-XOSI`，自动接管控制权、建立 40 Gb/s 双通道 PCIe 隧道、在「系统信息」原生显示雷雳总线与外设真实型号（含只读 USB4 DROM 读取），并自动注册原生「雷雳网桥 (`bridge0`)」。
 
 ## 功能
 
@@ -18,12 +18,13 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器的 macOS 原生内核�
 | --- | --- | --- |
 | 40 Gb/s 双通道绑定与双向 PCIe 隧道（NVMe 硬盘盒、扩展坞等） | SW CM（12 代 ～ 酷睿 Ultra） | ✅ 可用 |
 | 热插拔、双口换插、冷启动 / 重启免拔插 | SW CM | ✅ 可用 |
-| 原生「系统信息 → 雷雳/USB4」显示（`SPThunderboltDataType`） | SW CM & ICM | ✅ 可用 |
+| 原生「系统信息 → 雷雳/USB4」显示（`SPThunderboltDataType`，含 USB4 DROM 真实厂商/型号/修订号与 ICM 1–2 级上报） | SW CM & ICM（含 Maple Ridge） | ✅ 可用 |
 | 纯 MSI 事件驱动零冗余中断 & S0ix 深度睡眠唤醒（`D3hot` + `TDM0._PS3` + TRP LTR 清理） | Lunar Lake / SW CM | ✅ 可用 |
-| 原生「雷雳网桥 (`bridge0`)」（64 KB IPv4 TSO + `TBNET_E2E` 硬件流控） | Tiger Lake ICM | ✅ 可用 |
+| 独立 **Maple Ridge** 固件 ICM 协同、热插拔实时上报、睡眠唤醒与 `bridge0` | Maple Ridge（`1137`/`1134`） | ✅ 可用 |
+| 原生「雷雳网桥 (`bridge0`)」（64 KB IPv4 TSO + `TBNET_E2E` 硬件流控） | Tiger Lake & Maple Ridge ICM | ✅ 可用 |
 | 原生「雷雳网桥 (`bridge0`)」（SW CM XDomain + 双向 DMA Hop 隧道） | SW CM（12 代 ～ 酷睿 Ultra） | 🧪 实验性 — 单机 `bridge0` 已验，欢迎双机直连实测 |
-| USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 走独立物理通道不受影响） | 全部 | ⏳ 暂未实现 |
-| 多级菊花链（`Depth >= 2`） | 全部 | ⏳ 暂未实现 |
+| USB4 内部 DisplayPort 隧道（注：Type-C DP Alt Mode 与 Maple Ridge 固件 DP-in 均独立可用） | SW CM | ⏳ 暂未实现 |
+| 多级菊花链（`Depth >= 2`） | SW CM（Maple Ridge ICM 已支持 2 级只读上报） | ⏳ 暂未实现 |
 
 **40 Gb/s 链路 · 1802 MB/s 外置 NVMe 读取 · 18.3 Gbps 雷雳网桥 · 99.7% S0ix `SLP_S0`**
 
@@ -43,11 +44,13 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器的 macOS 原生内核�
 | **Arrow Lake-S/H & Meteor Lake-P/H** | `7ec2`、`7ec3` | `7ec4`、`7ec5`、`7ec6`、`7ec7` | ✅ 已实机验证（`7ec2`，Z890，macOS 15.8.1） |
 | **Alder Lake**（12 代） | `463e`、`466d` | `466e`、`463f`、`462f`、`461f` | ✅ 已实机验证（`463e`，i7-12700H，macOS 26.7.3） |
 | **Tiger Lake**（11 代 UP3/UP4/H） | `9a1b`、`9a1d`、`9a1f`、`9a21` | `9a23`～`9a29`、`9a2b`～`9a31` | ✅ 已实机验证（`9a1b`/`9a1d` PR #4；`9a1f` Issue #5，ICM + `bridge0`） |
+| **Maple Ridge 4C**（独立 JHL8540） | `1137` | 固件 ICM（`1136` 桥） | ✅ 已实机验证（ZBook Fury 16 G9 / MSI Z590 / MEG Z690I，macOS 15 & 26，Issue #6） |
+| **Maple Ridge 2C**（独立 JHL8340） | `1134` | 固件 ICM（`1133` 桥） | 🧪 已内置（待实机反馈） |
 | **Meteor Lake-M** | `7eb2` | `7eb4`、`7eb5` | 🧪 已内置（待实机反馈） |
 | **Raptor Lake**（13/14 代） | `a73e`、`a76d` | `a76e`、`a73f`、`a72f`、`a71f` | 🧪 已内置（待实机反馈） |
 | **Panther Lake-M/P**（酷睿 Ultra 3 代） | `e333`、`e334`、`e433`、`e434` | `e34e`/`e34f`/`e360`/`e337`、`e44e`/`e44f`/`e460`/`e437` | 🧪 已内置（待实机反馈） |
 
-暂不支持：**10 代 Ice Lake**（`8a17`/`8a0d`，苹果原生 `IOThunderboltFamily.kext` 已支持，主动排除以免冲突）以及**独立雷电芯片**（Alpine Ridge、Titan Ridge、Maple Ridge `1137`/`1134`）。
+暂不支持：**10 代 Ice Lake**（`8a17`/`8a0d`，苹果原生 `IOThunderboltFamily.kext` 已支持，主动排除以免冲突）以及**早期独立雷电芯片**（Alpine Ridge、Titan Ridge）。
 
 ## 安装
 
@@ -66,6 +69,7 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器的 macOS 原生内核�
 
 ## 已知说明
 
+- **独立 Maple Ridge 与 SSDT 说明**：板载独立 Maple Ridge（`8086:1137`）的笔记本/主板一般无需额外雷电 SSDT 即可直接使用。如果你在台式机扩展卡上已有旧雷电 SSDT，且其中将 `NHI0` 伪造成了 Titan Ridge（`device-id = 0x15eb` / `class-code`）以强行加载苹果官方 `AppleThunderboltNHI`，请仅删除 `NHI0._DSM` 中的 `device-id` 和 `class-code`（保留 `UPSB`/`DSB*`/`XHC*` 热插拔注入属性），露出真实 `8086:1137` 即可由 `OpenUSB4` 接管。
 - **Tiger Lake ICM 首次建链空闲延迟**：11 代 Tiger Lake（ICM 固件模式）开机后首次连接雷雳网络，空闲单包 `ping` 约 `5.5 ms`（0% 丢包，有并发流量时约 `0.4 ms` / 满速 `18.3 Gbps`）；物理拔插一次雷电线后空闲延迟稳定在 `~0.5 ms`。12 代及以上 SW CM 平台无此现象。
 - **NullMoth NVIDIA 驱动兼容**：若独显使用 NullMoth 且与雷电口同属 `PC00`，热插拔或唤醒触发 `IOPCIFamily` 重配置桥时可能导致显卡 CE 超时挂死，上游跟踪见 [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)。
 - **菜单栏 ExpressCard 图标**：外置 NVMe 走原生热插拔 PCIe 根端口，macOS 自动显示安全弹出图标属正常现象；按住 `⌘` 拖出菜单栏即可隐藏。
@@ -91,6 +95,9 @@ make clean && make
 
 ## 致谢
 
+- [@jzrodriguez98](https://github.com/jzrodriguez98)（`jlrycm`）— 独立 Intel Maple Ridge（`8086:1137`）MSI Z590 实机适配、Depth 1/2 只读探测与 ICM 事件修复、USB4 DROM 与 DP-in 验证
+- [@hongyizhuangyuan](https://github.com/hongyizhuangyuan) — HP ZBook Fury 16 G9（Alder Lake-HX + 板载 Maple Ridge `8086:1137`）无 SSDT 全功能及 4 次合盖睡眠唤醒实机验收（Issue #6）
+- [@FakeSMC](https://github.com/FakeSMC) — MSI MEG Z690I UNIFY（板载 Maple Ridge `8086:1137`）+ TB3 扩展坞热插拔与 `bridge0` 实机验证（Issue #6）
 - [@qqaoshi888](https://github.com/qqaoshi888) — Tiger Lake 固件 ICM 适配、参照 Linux 移植的 ThunderboltIP 雷雳网络实现及双机 `18.3 Gbps` `bridge0` 实机联调（PR #4）
 - [@daliansky](https://github.com/daliansky) — Arrow Lake-S（Z890）实机适配、macOS 15 prelink `-fno-use-cxa-atexit` 修复、TX IRQ 清理及下游热插拔 `NOTIFY_ACK` 防风暴修复（PR #2）
 - [@bmwisbmw](https://github.com/bmwisbmw) — 12 代 Alder Lake（`8086:463e`）实机验证与 NullMoth 兼容性排查（Issue #1）
