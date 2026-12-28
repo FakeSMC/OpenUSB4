@@ -5703,7 +5703,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.11.1 (+ Alpine Ridge C ICM support)");
+    LOG("start: OpenUSB4 v0.12.0 (SW CM + ICM + Alpine Ridge C)");
 
     if (!super::start(provider)) {
         return false;
