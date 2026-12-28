@@ -1720,6 +1720,7 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
             if (slot) {
                 bool isNewDev = (!slot->icmDsConnected || slot->icmDsRoute != route);
                 if (isNewDev) {
+                    slot->icmDsHasEventIds = false;
                     slot->icmDsVid = 0;
                     slot->icmDsDid = 0;
                     slot->icmDsRev = 0;
@@ -1734,8 +1735,9 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDsCurSpeed = gen3 ? 0x04U : 0x08U;     // 0x04 = 20 Gb/s/lane, 0x08 = 10 Gb/s/lane
                 slot->icmDsCurWidth = dualLane ? 0x02U : 0x01U; // 0x02 = x2 dual-lane, 0x01 = x1
                 if (epInfo.hasVss) {
-                    if (slot->icmDsVid == 0) slot->icmDsVid = epInfo.vssVendor;
-                    if (slot->icmDsDid == 0) slot->icmDsDid = epInfo.vssModel;
+                    slot->icmDsHasEventIds = true;
+                    slot->icmDsVid = epInfo.vssVendor;
+                    slot->icmDsDid = epInfo.vssModel;
                 }
                 if (epInfo.vendorName[0] != '\0') {
                     snprintf(slot->icmDsVendorName, sizeof(slot->icmDsVendorName), "%s", epInfo.vendorName);
@@ -1777,7 +1779,13 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
             if (slot && (!slot->icmDsConnected || slot->icmDsRoute == route)) {
                 slot->icmDsConnected = false;
                 slot->icmDsProbePending = false;
+                slot->icmDsHasEventIds = false;
                 slot->icmDsRoute = 0;
+                slot->icmDsUid = 0;
+                slot->icmDsVid = 0;
+                slot->icmDsDid = 0;
+                slot->icmDsVendorName[0] = '\0';
+                slot->icmDsModelName[0] = '\0';
                 removeDownstreamTbNode(slot);
             }
         }
@@ -3097,7 +3105,8 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                                       uint16_t dsVid, uint16_t dsDid, uint8_t dsRev,
                                       uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
                                       uint8_t dsLane1Port, uint8_t dsLane1Cap,
-                                      const char *customVendor, const char *customModel) {
+                                      const char *customVendor, const char *customModel,
+                                      uint64_t customUid) {
     if (!slot || !slot->hostLane0Node) {
         return;
     }
@@ -3134,7 +3143,10 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                             dsCurSpd0, dsCurW0, dsCurSpd0, dsCurW0);
     slot->dsLinkPortNode = linkPort;
 
-    IOThunderboltSwitchUSB4 *dsSw = OSTypeAlloc(IOThunderboltSwitchUSB4);
+    const bool isUsb4 = (dsVer >= 0x10U);
+    IOThunderboltSwitch *dsSw = isUsb4
+        ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
+        : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
     if (!dsSw || !dsSw->init() || !dsSw->attach(linkPort)) {
         OSSafeReleaseNULL(dsSw);
         removeDownstreamTbNode(slot);
@@ -3144,10 +3156,12 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                         ? customVendor : tbLookupVendorName(dsVid);
     const char *mName = (customModel && customModel[0] != '\0')
                         ? customModel : tbLookupModelName(dsVid, dsDid);
-    uint64_t dsUid = readRouterUID(dsRoute, dsVid, dsDid, dsLane0Cap != 0);
-    uint32_t dsReportVer = (dsVer >= 0x10U) ? 0x20U : 0x03U;
+    uint64_t dsUid = (customUid != 0)
+                     ? customUid
+                     : readRouterUID(dsRoute, dsVid, dsDid, (dsLane0Cap != 0 && isUsb4));
+    uint32_t dsReportVer = isUsb4 ? 0x20U : 0x03U;
 
-    dsSw->setName("IOThunderboltSwitchUSB4");
+    dsSw->setName(isUsb4 ? "IOThunderboltSwitchUSB4" : "IOThunderboltSwitchType4");
     tbSetSwitchProperties(dsSw, 1, dsRoute, dsUid, dsVid, dsDid, dsRev,
                           dsReportVer, dsUpPort, vName, mName);
     slot->dsSwitchNode = dsSw;
@@ -3185,14 +3199,25 @@ void OpenUSB4::publishIcmDownstreamTbNode(USB4PortSlot *slot) {
     tbSetPortLinkProperties(slot->dsLinkPortNode, upPort, 0, 1,
                             curSpd, curW, curSpd, curW);
 
+    const bool isUsb4 = (slot->icmDsVer >= 0x10U);
+    if (slot->dsSwitchNode) {
+        bool curIsUsb4 = (OSDynamicCast(IOThunderboltSwitchUSB4, slot->dsSwitchNode) != nullptr);
+        if (curIsUsb4 != isUsb4) {
+            removeDownstream2TbNode(slot);
+            detachAndReleaseTbNode(slot->dsSwitchNode, slot->dsLinkPortNode);
+            slot->dsSwitchNode = nullptr;
+        }
+    }
     if (!slot->dsSwitchNode) {
-        IOThunderboltSwitchUSB4 *dsSw = OSTypeAlloc(IOThunderboltSwitchUSB4);
+        IOThunderboltSwitch *dsSw = isUsb4
+            ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
+            : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
         if (!dsSw || !dsSw->init() || !dsSw->attach(slot->dsLinkPortNode)) {
             OSSafeReleaseNULL(dsSw);
             removeDownstreamTbNode(slot);
             return;
         }
-        dsSw->setName("IOThunderboltSwitchUSB4");
+        dsSw->setName(isUsb4 ? "IOThunderboltSwitchUSB4" : "IOThunderboltSwitchType4");
         slot->dsSwitchNode = dsSw;
     }
 
@@ -3202,7 +3227,7 @@ void OpenUSB4::publishIcmDownstreamTbNode(USB4PortSlot *slot) {
     const char *mName = (slot->icmDsModelName[0] != '\0')
                         ? slot->icmDsModelName
                         : tbLookupModelName(slot->icmDsVid, slot->icmDsDid);
-    uint32_t dsReportVer = (slot->icmDsVer >= 0x10U) ? 0x20U : 0x03U;
+    uint32_t dsReportVer = isUsb4 ? 0x20U : 0x03U;
 
     tbSetSwitchProperties(slot->dsSwitchNode, 1, slot->icmDsRoute, slot->icmDsUid,
                           slot->icmDsVid, slot->icmDsDid, slot->icmDsRev,
@@ -3231,8 +3256,13 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         uint8_t  rev = static_cast<uint8_t>((dsSw[1] >> 24) & 0xffU);
         uint8_t  ver = static_cast<uint8_t>((dsSw[4] >> 24) & 0xffU);
         if (vid != 0 && vid != 0xffffU) {
-            slot->icmDsVid = vid;
-            slot->icmDsDid = did;
+            // For TB3 routers (ver < 0x10), ROUTER_CS_0 holds Intel silicon IDs
+            // (e.g. 0x8086:0x15D3) rather than product Vendor/Model IDs; preserve
+            // the real DROM VSS IDs already delivered by ICM_EVENT_DEVICE_CONNECTED.
+            if (!slot->icmDsHasEventIds || ver >= 0x10U) {
+                slot->icmDsVid = vid;
+                slot->icmDsDid = did;
+            }
             slot->icmDsRev = rev;
             slot->icmDsVer = ver;
             if (dsUpPort != 0) {
@@ -3244,11 +3274,15 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
                 }
             }
         }
-        uint32_t uidDw[2] = {0, 0};
-        if (cfgRead(slot->icmDsRoute, kUSB4SpaceSwitch, 0, USB4_ROUTER_CS_7, 2, uidDw, 120)) {
-            uint64_t uid = (static_cast<uint64_t>(uidDw[0]) << 32) | uidDw[1];
-            if (uid != 0 && uid != 0xffffffffffffffffULL) {
-                slot->icmDsUid = uid;
+        // Only USB4 routers (ver >= 0x10) expose a 64-bit UID in ROUTER_CS_7..8;
+        // on TB3 routers those registers do not hold the UID (keep ep_uuid UID).
+        if (slot->icmDsVer >= 0x10U) {
+            uint32_t uidDw[2] = {0, 0};
+            if (cfgRead(slot->icmDsRoute, kUSB4SpaceSwitch, 0, USB4_ROUTER_CS_7, 2, uidDw, 120)) {
+                uint64_t uid = (static_cast<uint64_t>(uidDw[0]) << 32) | uidDw[1];
+                if (uid != 0 && uid != 0xffffffffffffffffULL) {
+                    slot->icmDsUid = uid;
+                }
             }
         }
         if (fIcmProtoVersion >= 3 && slot->icmDsVer >= 0x10U) {
@@ -3572,7 +3606,10 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     tbSetPortLinkProperties(link, r2->upPort, 0, 1, curSpd, curW, curSpd, curW);
     slot->ds2LinkPortNode = link;
 
-    IOThunderboltSwitchUSB4 *sw = OSTypeAlloc(IOThunderboltSwitchUSB4);
+    const bool isUsb4 = (r2->ver >= 0x10U);
+    IOThunderboltSwitch *sw = isUsb4
+        ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
+        : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
     if (!sw || !sw->init() || !sw->attach(link)) {
         OSSafeReleaseNULL(sw);
         removeDownstream2TbNode(slot);
@@ -3583,9 +3620,9 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     uint8_t  repRev = r2->hasDromRev   ? r2->dromModelRev : r2->rev;
     const char *vName = (r2->vendorName[0] != '\0') ? r2->vendorName : tbLookupVendorName(repVid);
     const char *mName = (r2->modelName[0] != '\0')  ? r2->modelName  : tbLookupModelName(repVid, repDid);
-    uint64_t uid = readRouterUID(route2, repVid, repDid, r2->upLaneCap != 0);
-    uint32_t reportVer = (r2->ver >= 0x10U) ? 0x20U : 0x03U;
-    sw->setName("IOThunderboltSwitchUSB4");
+    uint64_t uid = readRouterUID(route2, repVid, repDid, (r2->upLaneCap != 0 && isUsb4));
+    uint32_t reportVer = isUsb4 ? 0x20U : 0x03U;
+    sw->setName(isUsb4 ? "IOThunderboltSwitchUSB4" : "IOThunderboltSwitchType4");
     tbSetSwitchProperties(sw, 2, route2, uid, repVid, repDid, repRev, reportVer, r2->upPort,
                           vName, mName);
     slot->ds2SwitchNode = sw;
@@ -3699,14 +3736,20 @@ void OpenUSB4::icmReportDownstream(const char *why) {
 
         if (st != 2U) {
             if (slot->dsSwitchNode || slot->dsLinkPortNode) {
-                slot->icmDsConnected = false;
-                slot->icmDsProbePending = false;
-                slot->icmDsRoute = 0;
                 removeDownstreamTbNode(slot); // also removes 2nd hop & resets host port to idle
                 snprintf(val, sizeof(val), "removed (%s) lane_state=%u", why, st);
                 setProperty(key, val);
                 LOG("ICM report: P%02u link down (state=%u), downstream nodes removed", slot->lane0Port, st);
             }
+            slot->icmDsConnected = false;
+            slot->icmDsProbePending = false;
+            slot->icmDsHasEventIds = false;
+            slot->icmDsRoute = 0;
+            slot->icmDsUid = 0;
+            slot->icmDsVid = 0;
+            slot->icmDsDid = 0;
+            slot->icmDsVendorName[0] = '\0';
+            slot->icmDsModelName[0] = '\0';
             slot->icmDsProbeTries = 0;
             if (st == 1U && slot->hotPlugRetries < 6) { // TRAINING: look again shortly
                 slot->hotPlugRetries++;
@@ -3735,15 +3778,19 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             if (fallbackPublished) {
                 removeDownstreamTbNode(slot);
             }
-            uint16_t repVid = r1.dromVendorId ? r1.dromVendorId : r1.vid;
-            uint16_t repDid = r1.dromVendorId ? r1.dromModelId  : r1.did;
+            const bool useCachedTb3 = (r1.ver < 0x10U && !r1.hasDrom);
+            uint16_t repVid = r1.dromVendorId ? r1.dromVendorId
+                            : ((useCachedTb3 && slot->icmDsHasEventIds && slot->icmDsVid != 0) ? slot->icmDsVid : r1.vid);
+            uint16_t repDid = r1.dromVendorId ? r1.dromModelId
+                            : ((useCachedTb3 && slot->icmDsHasEventIds && slot->icmDsDid != 0) ? slot->icmDsDid : r1.did);
             uint8_t  repRev = r1.hasDromRev   ? r1.dromModelRev : r1.rev;
+            uint64_t repUid = (useCachedTb3 && slot->icmDsUid != 0) ? slot->icmDsUid : 0ULL;
             const char *vName = (r1.vendorName[0] != '\0') ? r1.vendorName
                               : (slot->icmDsVendorName[0] != '\0' ? slot->icmDsVendorName : nullptr);
             const char *mName = (r1.modelName[0] != '\0')  ? r1.modelName
                               : (slot->icmDsModelName[0] != '\0'  ? slot->icmDsModelName  : nullptr);
             publishDownstreamTbNode(slot, route1, repVid, repDid, repRev, r1.ver,
-                                    r1.upPort, r1.upLaneCap, 0, 0, vName, mName);
+                                    r1.upPort, r1.upLaneCap, 0, 0, vName, mName, repUid);
             slot->icmDsConnected = true;
             slot->icmDsRoute = route1;
             slot->icmDsProbeTries = 0;
@@ -3751,7 +3798,7 @@ void OpenUSB4::icmReportDownstream(const char *why) {
                      "published (%s) route=0x%llx VID=0x%04x DID=0x%04x rev=0x%02x up=%u ver=0x%02x spd=0x%x w=%u drom=%u v=\"%s\" m=\"%s\"",
                      why, (unsigned long long)route1, repVid, repDid, repRev,
                      r1.upPort, r1.ver, curSpd, curW, r1.hasDrom ? 1 : 0,
-                     r1.vendorName, r1.modelName);
+                     vName ? vName : "", mName ? mName : "");
             setProperty(key, val);
             LOG("ICM report: P%02u %s", slot->lane0Port, val);
         } else if (!ok && !slot->dsSwitchNode) {
@@ -5246,7 +5293,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.10.0");
+    LOG("start: OpenUSB4 v0.11.0");
 
     if (!super::start(provider)) {
         return false;

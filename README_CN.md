@@ -93,10 +93,11 @@ OpenUSB4 是面向 Intel 集成雷电 4 / USB4 控制器及独立 Intel Maple Ri
 | `-openusb4_off` | 应急关闭开关，完全跳过驱动加载（同时兼容旧参数 `-lnlusb4_off`）。 |
 | `-openusb4_nonet` | 仅关闭雷雳网桥（`bridge0`）虚拟网卡，保留 USB4 PCIe 隧道功能。 |
 | `-openusb4_noe2e` | 关闭 ThunderboltIP 接收环的 NHI 硬件端到端流控（`TBNET_E2E`，默认开启）。 |
+| `-openusb4_nobridge` | 关闭独立 Maple Ridge 的开机前 `PCI-Thunderbolt` 自动注入钩子（`OpenUSB4BridgePrep`）。 |
 
 ## 已知说明
 
-- **独立 Maple Ridge 与 SSDT 说明**：板载独立 Maple Ridge（`8086:1137`）的笔记本/主板一般无需额外雷电 SSDT 即可直接使用。如果你在台式机扩展卡上已有旧雷电 SSDT，且其中将 `NHI0` 伪造成了 Titan Ridge（`device-id = 0x15eb` / `class-code`）以强行加载苹果官方 `AppleThunderboltNHI`，请仅删除 `NHI0._DSM` 中的 `device-id` 和 `class-code`（保留 `UPSB`/`DSB*`/`XHC*` 热插拔注入属性），露出真实 `8086:1137` 即可由 `OpenUSB4` 接管。
+- **独立 Maple Ridge 免雷电 SSDT**：`OpenUSB4` 内置纯 IOKit 钩子 `OpenUSB4BridgePrep`，抢在 `AppleACPIPCI` / `IOPCIConfigurator` 启动前自动扫描任意 PCIe 插槽上的独立 Maple Ridge（`8086:1136`/`1133`），并向 `IODeviceTree` 自动注入 `PCI-Thunderbolt = 1` 及内部 xHCI 桥的 `PCIHotplugCapable = 0`。台式机雷电扩展卡和板载 Maple Ridge **均无需编写雷电 SSDT**（如果你原本装有伪装 Titan Ridge `0x15eb` 的旧雷电 SSDT，直接禁用即可避免苹果官方驱动抢占）；若原厂 BIOS 或既有 SSDT 已配置 `PCI-Thunderbolt`，驱动会自动检测并跳过。
 - **Tiger Lake ICM 首次建链空闲延迟**：11 代 Tiger Lake（ICM 固件模式）开机后首次连接雷雳网络，空闲单包 `ping` 约 `5.5 ms`（0% 丢包，有并发流量时约 `0.4 ms` / 满速 `18.3 Gbps`）；物理拔插一次雷电线后空闲延迟稳定在 `~0.5 ms`。12 代及以上 SW CM 平台无此现象。
 - **NullMoth NVIDIA 驱动兼容**：若独显使用 NullMoth 且与雷电口同属 `PC00`，热插拔或唤醒触发 `IOPCIFamily` 重配置桥时可能导致显卡 CE 超时挂死，上游跟踪见 [nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)。
 - **菜单栏 ExpressCard 图标**：外置 NVMe 走原生热插拔 PCIe 根端口，macOS 自动显示安全弹出图标属正常现象；按住 `⌘` 拖出菜单栏即可隐藏。

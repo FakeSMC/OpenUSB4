@@ -1,8 +1,12 @@
 # 雷电 4 / USB4 线进度状态（H3C MegaBook 14）
 
-> **最后更新**：2026-12-27  
+> **最后更新**：2026-12-28  
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
+>
+> **v0.11.0（独立 Maple Ridge 零 SSDT 自动注入 + 雷电 3 下游设备显示与唤醒修复）**：
+> - 新增纯 IOKit 预配置钩子 `OpenUSB4BridgePrep`（[BridgePrep.cpp](BridgePrep.cpp)，`IOACPIPlatformDevice` `PNP0A08`/`PNP0A03` `IOProbeScore = 10000`、`OSBundleRequired = Root`），抢在 `AppleACPIPCI` / `IOPCIConfigurator` 启动前只读扫描 PCI 桥，自动定位任意插槽下的独立 Maple Ridge `UPSB`（`8086:1136`/`1133`）并向 `IODeviceTree` 注入 `PCI-Thunderbolt = 1` 及内部 xHCI 桥（`8086:1138`/`1135`）的 `PCIHotplugCapable = 0`，随后始终返回 `nullptr` 交还 `AppleACPIPCI`（已有 `PCI-Thunderbolt` 时自动跳过；新增 `-openusb4_nobridge` 应急开关）。已在 Lunar Lake（`ok_no_maple_ridge (pre_pci=1)` 零回归）与 MSI Z590 Maple Ridge 桌面扩展卡（`@jzrodriguez98` 禁用整个 `SSDT-THB4-RP21` 后 `found=1 injected=1 last_rp=1b.4 upsb=0x1136 xhci_dsb=2`、双口热插拔/换口、`IOPCITunnelled = Yes`、USB 与 `bridge0` 全部正常）双端实机验证通过。
+> - 修复 Issue #6（`@FakeSMC`）反馈的两个雷电 3 下游设备显示问题：新增 `IOThunderboltSwitchType4` 上报类使 TB3 外设（`ver < 0x10`）在系统信息中原生显示 `Mode: Thunderbolt 3`（不再显示 `Unknown Thunderbolt Version`）；并在睡眠唤醒后完整保留缓存的 TB3 真实 `VID`/`DID`/`UID`（不再被 `0x8086:0x15D3` 或无效 `ROUTER_CS_7..8` 覆盖，仅在真实拔出时清空）。
 >
 > **v0.10.0（新增独立 Intel Maple Ridge JHL8540/JHL8340 固件 ICM 适配 + USB4 DROM 读取，三台社区真机实测通过）**：基于 `fIsDiscrete` 严格隔离所有集成平台专属寄存器（`VS_CAP_*` / `TDM0._PS0/_PS3` / `_OSC` / `ForcePower` / `LTR` / `PHY_PORT_CS1`），新增独立式 **Intel Maple Ridge 4C (`8086:1137`) / 2C (`8086:1134`)** 固件 ICM 支持；联合社区贡献者 `@jzrodriguez98`（`jlrycm`）实现 **Depth 1 / Depth 2 只读拓扑探测**、`ICM_EVENT_DEVICE_CONNECTED/DISCONNECTED` 事件修复、以及基于 `ICM_USB4_SWITCH_OP` (`0x20` / `DROM_READ 0x24`) 的**只读 USB4 DROM 解析**（读取外设真实厂商名、产品名与硬件修订号），同时完善了独立芯片睡眠唤醒（`NHI_MAILBOX_DRV_UNLOADS` + 唤醒重建）、事件触发 RX0 屏蔽保护与 5 秒只读拓扑刷新。现有集成平台（Tiger Lake ～ Panther Lake）零行为改动。
 > - **社区三台独立 Maple Ridge (`8086:1137`) 真机实测全部通过**：

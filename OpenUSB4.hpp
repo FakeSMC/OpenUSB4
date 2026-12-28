@@ -72,13 +72,14 @@ struct USB4PortSlot {
     IOThunderboltPort       *hostLane0Node;
     IOThunderboltPort       *hostLane1Node;
     IOThunderboltPort       *dsLinkPortNode;
-    IOThunderboltSwitchUSB4 *dsSwitchNode;
+    IOThunderboltSwitch     *dsSwitchNode;
     IOThunderboltPort       *dsSwPort0Node;
     IOThunderboltPort       *dsSwPort1Node;
 
     // Firmware ICM downstream device tracking (read-only reporting)
     bool         icmDsConnected;
     bool         icmDsProbePending;
+    bool         icmDsHasEventIds;
     uint64_t     icmDsRoute;
     uint64_t     icmDsUid;
     uint16_t     icmDsVid;
@@ -94,7 +95,7 @@ struct USB4PortSlot {
     // Second-hop (Depth = 2) read-only reporting below dsSwitchNode (e.g. dock -> enclosure)
     IOThunderboltPort       *ds2DownPortNode;   // child of dsSwitchNode: downstream lane port
     IOThunderboltPort       *ds2LinkPortNode;   // child of ds2DownPortNode: upstream port of router 2
-    IOThunderboltSwitchUSB4 *ds2SwitchNode;     // child of ds2LinkPortNode (Depth = 2)
+    IOThunderboltSwitch     *ds2SwitchNode;     // child of ds2LinkPortNode (Depth = 2)
     uint64_t                 ds2Route;
     uint8_t                  ds2Port;           // lane 0 port on router 1 leading to router 2
     uint8_t                  icmDsProbeTries;   // failed first-hop header reads since link-up
@@ -430,7 +431,8 @@ private:
                                  uint8_t dsVer, uint8_t dsUpPort, uint8_t dsLane0Cap,
                                  uint8_t dsLane1Port, uint8_t dsLane1Cap,
                                  const char *customVendor = nullptr,
-                                 const char *customModel = nullptr);
+                                 const char *customModel = nullptr,
+                                 uint64_t customUid = 0);
     void publishIcmDownstreamTbNode(USB4PortSlot *slot);
     void enrichIcmDownstreamTbNode(USB4PortSlot *slot);
     void removeDownstreamTbNode(USB4PortSlot *slot);
