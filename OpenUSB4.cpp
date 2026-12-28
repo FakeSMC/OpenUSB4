@@ -1744,17 +1744,35 @@ bool OpenUSB4::icmInit() {
     // exists in our driver state.
     fIcmEventsBlocked = true;
 
-    // Three-way cold-boot physical port reset handling (Linux icm_firmware_init()):
+    // Alpine Ridge only (Linux icm_firmware_init() -> icm_ar_get_mode()):
+    // send NHI_MAILBOX_ALLOW_ALL_DEVS after NVM_AUTH_DONE (both on cold boot
+    // and on S3 wake) so firmware authorizes all devices without userspace CM.
+    if (ar) {
+        uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
+        setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
+        if (opMode == NHI_FW_CM_MODE) {
+            bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+            uint32_t inmail = readMMIO32(NHI_REG_INMAIL_CMD);
+            setProperty("Stage2_Mailbox_AllowAll",
+                        mbOk ? "ok" : ((inmail & NHI_REG_INMAIL_ERROR) ? "fw_err" : "timeout"));
+        } else {
+            setProperty("Stage2_Mailbox_AllowAll", "safe_mode");
+        }
+    }
+
+    // Three-way physical port reset handling (Linux icm_firmware_init()):
     // - Integrated Tiger Lake ICM (!fIsDiscrete): reset already-UP links once
-    //   before ICM_DRIVER_READY so pre-trained links re-emit XDOMAIN_CONNECTED.
+    //   before ICM_DRIVER_READY so cold-boot pre-trained links re-emit XDOMAIN_CONNECTED.
     // - Discrete Maple Ridge (fIsDiscrete && !ar): NEVER reset phy ports so we
     //   do not bounce cold-booted external NVMe enclosures.
-    // - Discrete Alpine Ridge (ar): defer one-shot reset until after the first
-    //   ICM_DRIVER_READY confirms the root switch config space is readable.
+    // - Discrete Alpine Ridge (ar): defer reset until after ICM_DRIVER_READY
+    //   confirms the root switch config space is readable (runs on both cold
+    //   boot and S3 wake so an already-UP cable retrains and reconnects bridge0).
     if (!fIsDiscrete && !fIcmPhyPortResetDone) {
         fIcmPhyPortResetDone = true;
         icmResetConnectedPhyPorts();
     } else if (ar && !fIcmPhyPortResetDone) {
+        fIcmPhyPortResetDone = true;
         setProperty("Stage2_ICM_PhyPortReset", "deferred_ar");
     }
     if (!icmDriverReady()) {
@@ -1774,15 +1792,15 @@ bool OpenUSB4::icmInit() {
             setProperty("Stage2_ICM_RootSwitch", "readable");
             LOG("ICM: root switch config space accessible (sw0=0x%08x)", tmp);
             // Linux icm_firmware_init() -> icm_reset_phy_port() on Alpine
-            // Ridge: with a cable attached at power-on, firmware has already
-            // trained the link and built an approved pre-boot XDomain before
-            // our RX ring was live. Toggle PHY_PORT_CS1_LINK_DISABLE once on
-            // first init to force a full DEVICE_CONNECTED -> XDOMAIN_CONNECTED
-            // cycle, drop stale queued events, and re-handshake. Hotplug (ports
-            // not UP), resume (fIcmPhyPortResetDone already true), Maple Ridge,
-            // and Tiger Lake are untouched.
-            if (ar && !fIcmPhyPortResetDone) {
-                fIcmPhyPortResetDone = true;
+            // Ridge: on both cold boot and S3 wake with a cable attached,
+            // firmware has already trained the link and holds pre-existing
+            // XDomain state before our RX ring is live. Toggle
+            // PHY_PORT_CS1_LINK_DISABLE whenever a physical port is already UP
+            // to force a clean DEVICE_CONNECTED -> XDOMAIN_CONNECTED cycle,
+            // drop stale queued events, and re-handshake. No-cable boot/wake
+            // (ports not UP), Maple Ridge, and Tiger Lake are untouched.
+            if (ar) {
+                fColdBootPretrainedLink = false;
                 icmResetConnectedPhyPorts();
                 if (fColdBootPretrainedLink) {
                     fDeferredIcmTail = fDeferredIcmHead;
@@ -5757,11 +5775,22 @@ bool OpenUSB4::start(IOService *provider) {
     // 3. Start Control Ring 0, configure Host Router, bring up connected/hotplug PCIe tunnels
     bool hrOk = false;
     if (initControlRings()) {
-        if (fIsDiscrete) {
-            // Discrete ICM path (Maple Ridge / Alpine Ridge C — Linux icm_tgl_is_supported +
-            // icm_ar_get_mode + icm_tr/ar_driver_ready): wait for NVM_AUTH_DONE, read
-            // OUTMAIL_CMD OPMODE, allow all devices in FW CM mode, then run read-only ICM
-            // enumeration. Never fall back to SW CM.
+        if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+            // Discrete Alpine Ridge C ICM path (Linux icm_ar_get_mode +
+            // icm_ar_driver_ready): icmInit() waits for NVM_AUTH_DONE, checks
+            // OUTMAIL_CMD OPMODE, sends NHI_MAILBOX_ALLOW_ALL_DEVS, handshakes
+            // ICM_DRIVER_READY, and retrains any pre-boot UP phy ports.
+            // Never fall back to SW CM.
+            if (icmInit()) {
+                LOG("start: AR ICM firmware ready, enumerating host router (ICM read-only)");
+                hrOk = enumerateHostRouterICM();
+            } else {
+                LOG("start: AR ICM init failed (not falling back to SW CM)");
+            }
+        } else if (fIsDiscrete) {
+            // Discrete Maple Ridge ICM path (Linux icm_tgl_is_supported + icm_ar_get_mode +
+            // icm_tr_driver_ready): wait for NVM_AUTH_DONE, read OUTMAIL_CMD OPMODE, allow all
+            // devices in FW CM mode, then run read-only ICM enumeration. Never fall back to SW CM.
             uint32_t fwSts = 0;
             bool authOk = waitIcmNvmAuth(3000U, 50U, &fwSts);
             uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
@@ -6019,20 +6048,31 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             fPCIDevice->setMemoryEnable(true);
             fPCIDevice->setBusMasterEnable(true);
         }
-        if (fIsDiscrete) {
+        if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+            if (wakePmcsr == 0xffffU || (wakePmcsr & kPCIPMCSPowerStateMask) != kPCIPMCSPowerStateD0) {
+                // Re-ensure D0 + Memory/BusMaster if AR was briefly gated after S3 wake
+                wakePmcsr = setPCIPowerStateD3(false);
+                if (fPCIDevice) {
+                    fPCIDevice->setMemoryEnable(true);
+                    fPCIDevice->setBusMasterEnable(true);
+                }
+            }
+            publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
+            IOSleep(100);
+            // Alpine Ridge (NUC8): idempotent BAR0 OSUP handshake on wake and
+            // re-clear any PCI ejectable flags restored across S3; icmInit()
+            // below handles NVM_AUTH, ALLOW_ALL_DEVS, DRIVER_READY, and
+            // PHY_PORT_CS1 link retrain for connected cables.
+            (void)assertForcePower(true);
+            (void)clearArPciEjectableChain(fPCIDevice);
+            (void)clearArPciEjectableTree(fPCIDevice);
+            fArEjectableSweepLeft = 10;
+        } else if (fIsDiscrete) {
             publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
             if (!fPCIDevice || fPCIDevice->configRead16(kIOPCIConfigVendorID) == 0xffffU) {
                 LOG("setPowerState: discrete NHI not present on wake");
                 setProperty("Stage5_DiscreteWake", "pci_not_present");
                 return kIOPMAckImplied;
-            }
-            if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
-                // Alpine Ridge (NUC8): idempotent BAR0 OSUP handshake on wake and
-                // re-clear any PCI ejectable flags restored across S3.
-                (void)assertForcePower(true);
-                (void)clearArPciEjectableChain(fPCIDevice);
-                (void)clearArPciEjectableTree(fPCIDevice);
-                fArEjectableSweepLeft = 10;
             }
             uint32_t fwSts = 0;
             (void)waitIcmNvmAuth(3000U, 50U, &fwSts);
