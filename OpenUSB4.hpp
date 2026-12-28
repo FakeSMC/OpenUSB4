@@ -80,6 +80,8 @@ struct USB4PortSlot {
     bool         icmDsConnected;
     bool         icmDsProbePending;
     bool         icmDsHasEventIds;
+    bool         icmDsCfgVerified;
+    uint8_t      icmDsEnrichRetries;
     uint64_t     icmDsRoute;
     uint64_t     icmDsUid;
     uint16_t     icmDsVid;

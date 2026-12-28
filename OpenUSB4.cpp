@@ -2047,6 +2047,8 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 bool isNewDev = (!slot->icmDsConnected || slot->icmDsRoute != route);
                 if (isNewDev) {
                     slot->icmDsHasEventIds = false;
+                    slot->icmDsCfgVerified = false;
+                    slot->icmDsEnrichRetries = 0;
                     slot->icmDsVid = 0;
                     slot->icmDsDid = 0;
                     slot->icmDsRev = 0;
@@ -2123,6 +2125,8 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDsConnected = false;
                 slot->icmDsProbePending = false;
                 slot->icmDsHasEventIds = false;
+                slot->icmDsCfgVerified = false;
+                slot->icmDsEnrichRetries = 0;
                 slot->icmDsRoute = 0;
                 slot->icmDsUid = 0;
                 slot->icmDsVid = 0;
@@ -3643,6 +3647,8 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
             }
             slot->icmDsRev = rev;
             slot->icmDsVer = ver;
+            slot->icmDsCfgVerified = true;
+            slot->icmDsEnrichRetries = 0;
             if (dsUpPort != 0) {
                 slot->icmDsUpPort = dsUpPort;
             } else {
@@ -3696,12 +3702,32 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         slot->icmDsCurWidth = hCurW;
     }
 
-    char key[48], diag[128];
+    if (!slot->icmDsCfgVerified) {
+        // Check local Host Router USB4 PORT_CS_18.TCM (TBT3-Compatible Mode):
+        // even if downstream cfgRead is still settling after hotplug, TCM=1 tells us
+        // immediately that the attached link partner is Thunderbolt 3 (not USB4).
+        if (slot->usb4CapOff != 0) {
+            uint32_t cs18 = 0;
+            if (cfgRead(0, kUSB4SpacePort, slot->lane0Port,
+                        slot->usb4CapOff + USB4_PORT_CS_18, 1, &cs18, 100) &&
+                (cs18 & USB4_PORT_CS_18_TCM)) {
+                slot->icmDsVer = 0x03U;
+            }
+        }
+        if (slot->icmDsEnrichRetries < 4U) {
+            // Hot-plug timing window: firmware may still be bringing up the TB3/USB4
+            // downstream router at +120ms; retry a few times before falling back to Watchdog.
+            slot->icmDsEnrichRetries++;
+            slot->icmDsProbePending = true;
+        }
+    }
+
+    char key[48], diag[144];
     snprintf(key, sizeof(key), "Stage6_ICM_DS_P%02u", slot->lane0Port);
-    snprintf(diag, sizeof(diag), "cfg=%s vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x",
-             swReadOk ? "ok" : "fallback",
+    snprintf(diag, sizeof(diag), "cfg=%s vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x tries=%u",
+             slot->icmDsCfgVerified ? "ok" : "fallback",
              slot->icmDsVid, slot->icmDsDid, slot->icmDsRev, slot->icmDsVer,
-             slot->icmDsCurSpeed, slot->icmDsCurWidth);
+             slot->icmDsCurSpeed, slot->icmDsCurWidth, slot->icmDsEnrichRetries);
     setProperty(key, diag);
 
     publishIcmDownstreamTbNode(slot);
@@ -4129,6 +4155,8 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDsConnected = false;
             slot->icmDsProbePending = false;
             slot->icmDsHasEventIds = false;
+            slot->icmDsCfgVerified = false;
+            slot->icmDsEnrichRetries = 0;
             slot->icmDsRoute = 0;
             slot->icmDsUid = 0;
             slot->icmDsVid = 0;
@@ -4153,7 +4181,8 @@ void OpenUSB4::icmReportDownstream(const char *why) {
         slot->lane0SupWidth = supW;
 
         const uint64_t route1 = slot->lane0Port; // hop 1 = host lane-0 port number
-        const bool fallbackPublished = (slot->dsSwitchNode && slot->icmDsProbeTries == 0xffU);
+        const bool fallbackPublished = (slot->dsSwitchNode &&
+                                        (slot->icmDsProbeTries == 0xffU || !slot->icmDsCfgVerified));
         const bool needPublish = (!slot->dsSwitchNode || fallbackPublished);
         USB4RouterProbe r1;
         // Only perform the USB4 DROM read when publishing a newly detected router.
@@ -4183,6 +4212,9 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDsUpPort = r1.upPort;
             slot->icmDsCurSpeed = curSpd ? curSpd : 0x04U;
             slot->icmDsCurWidth = curW ? curW : 0x01U;
+            slot->icmDsCfgVerified = true;
+            slot->icmDsEnrichRetries = 0;
+            slot->icmDsProbePending = false;
             slot->icmDsProbeTries = 0;
             snprintf(val, sizeof(val),
                      "published (%s) route=0x%llx VID=0x%04x DID=0x%04x rev=0x%02x up=%u ver=0x%02x spd=0x%x w=%u drom=%u v=\"%s\" m=\"%s\"",
@@ -5453,6 +5485,16 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                 self->publishLinkDiagnostics("Event");
             }
             self->setRx0InterruptMask(true);
+            bool needEnrichRetry = false;
+            for (uint8_t i = 0; i < self->fPortCount; i++) {
+                if (self->fPorts[i].icmDsProbePending) {
+                    needEnrichRetry = true;
+                    break;
+                }
+            }
+            if (needEnrichRetry && sender) {
+                sender->setTimeoutMS(350);
+            }
         }
         return;
     }
@@ -5938,6 +5980,8 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 if (fIcmMode && (fPorts[i].icmDsConnected || fPorts[i].dsSwitchNode)) {
                     fPorts[i].icmDsConnected = false;
                     fPorts[i].icmDsProbePending = false;
+                    fPorts[i].icmDsCfgVerified = false;
+                    fPorts[i].icmDsEnrichRetries = 0;
                     fPorts[i].icmDsRoute = 0;
                     removeDownstreamTbNode(&fPorts[i]);
                 }
