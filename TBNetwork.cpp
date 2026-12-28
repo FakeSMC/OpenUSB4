@@ -123,13 +123,16 @@ bool TBNetController::start(IOService *provider) {
 }
 
 void TBNetController::stop(IOService *provider) {
+    setProperty("Stage9_NetStop", "enter");
     if (fOwner) {
         fOwner->tbipNetControllerStopping();
+        setProperty("Stage9_NetStop", "tbip_stopped");
     }
     fStarted = false;
     fEnabled = false;
     OSSafeReleaseNULL(fInterface);
     super::stop(provider);
+    setProperty("Stage9_NetStop", "done");
 }
 
 bool TBNetController::configureInterface(IONetworkInterface *interface) {

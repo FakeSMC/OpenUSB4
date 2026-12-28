@@ -63,7 +63,8 @@ void tbSetPortLinkProperties(IOThunderboltPort *portNode,
                              uint32_t supSpeed,
                              uint32_t supWidth,
                              uint32_t curSpeed,
-                             uint32_t curWidth) {
+                             uint32_t curWidth,
+                             uint32_t maxSupSpeed) {
     if (!portNode) {
         return;
     }
@@ -82,6 +83,9 @@ void tbSetPortLinkProperties(IOThunderboltPort *portNode,
     // Speed bits: 0x8 = 10 Gb/s (Gen2), 0x4 = 20 Gb/s (Gen3), 0x2 = 40 Gb/s (Gen4)
     // Width bits: 0x1 = x1 lane, 0x2 = x2 dual-lane bonded
     uint32_t effSupSpeed = (supSpeed != 0) ? supSpeed : 0x0cU; // Gen2 + Gen3 (up to 20 Gb/s/lane)
+    if (maxSupSpeed != 0 && effSupSpeed > maxSupSpeed) {
+        effSupSpeed = maxSupSpeed; // Thunderbolt 3 (Alpine Ridge): 10 Gb/s/lane only
+    }
     uint32_t effSupWidth = (supWidth != 0) ? supWidth : 0x03U; // x1 + x2 (up to 40 Gb/s total)
     portNode->setProperty("Supported Link Speed", static_cast<unsigned long long>(effSupSpeed), 32);
     portNode->setProperty("Supported Link Width", static_cast<unsigned long long>(effSupWidth), 32);
