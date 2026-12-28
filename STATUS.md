@@ -4,6 +4,10 @@
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
 >
+> **v0.12.0（合入社区 PR #7：独立 Intel Alpine Ridge C 雷电 3 `8086:15d9`/`15d2` ICM 支持 + 通用 `clearArPciEjectableTree` + NUC8 ACPI 补丁）**：
+> - 合入 `@qqaoshi888` 的 PR #7 并在最新 `main`（`v0.11.1`）上完成完整整合与四路隔离（集成 SW CM / 集成 Tiger Lake ICM / 独立 Maple Ridge ICM / 独立 Alpine Ridge C ICM）：`USB4PlatformEntry` 采用正交 `flags`（`kUSB4PlatDiscrete`）与 `icmOps`（`kUSB4IcmOpsIcl` vs `kUSB4IcmOpsAlpineRidge`），为独立式 Alpine Ridge C 2C（`JHL6340 8086:15d9`）/ 4C（`JHL6540 8086:15d2`）提供 BAR0 `DP2T/DT2P` OSUP 握手、`icm_ar_ops` ICM 协议（`DRIVER_READY`、`APPROVE_PCI`、`connectionKey`、32 字节 `APPROVE_XDOMAIN`、`NHI_MAILBOX_DISCONNECT_PA/PB`）、TB3 速率上限钳位（`0x08` / 20 Gb/s/lane）、以及基于上游交换桥（`8086:15da`/`15d3`）自动定位 PCIe Root Port 的通用 `removable/ejectable` 清理；完整拦截雷电 3 不支持的 USB4 DROM（`0x20`/`0x24`）与 Maple Ridge Depth 1/2 轮询，并保留 `Models/NUC8/` 下的 NUC8 ACPI 补丁与双语文档。
+> - 双端真机回归验收全部通过：Intel NUC8i5BEK（`8086:15d9`，macOS 15.8.2，`@qqaoshi888`）冷启动/无缆启动/热插拔/S3 睡眠唤醒自动重连 `bridge0`（`16.2/19.1 Gbps`）/防误退全部正常；本机 H3C MegaBook 14（Lunar Lake `8086:a833`，SW CM）冷启识别 `ASM2464PD` 40 Gb/s、插盘与空载两次 S0ix 睡眠唤醒（`Stage5_Sleep_PMCSR = 0x000b`、`Stage5_TDM0_PS3 = ok`、`Stage5_WakeCount = 2`）及拔出 LTR 复位零回归。
+>
 > **v0.11.1（修复冷启动与唤醒 `cfgRead`/`cfgWrite` 误丢弃 ICM 固件事件包）**：`cfgRead()` 与 `cfgWrite()` 在校验 USB4 CRC-32C 之前优先转发 `PDF=10`（`kUSB4PkgIcmEvent`，固件事件本身不带 USB4 CRC-32C），解决冷启动与唤醒后 `ICM_EVENT_DEVICE_CONNECTED` 在枚举配置读取窗口内被静默丢弃的问题（彻底解决雷电 3 扩展坞冷启动未拔插时不显示真名/真实 VID/DID/UID 的问题，Issue #6 `@FakeSMC`）。
 >
 > **v0.11.0（独立 Maple Ridge 零 SSDT 自动注入 + 雷电 3 下游设备显示与唤醒修复）**：
