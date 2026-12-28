@@ -1830,6 +1830,9 @@ bool OpenUSB4::icmInit() {
 // ring, in FIFO order. Advance the tail before dispatch because icmHandleEvent()
 // may issue its own icmRequest() and enqueue further events.
 void OpenUSB4::dispatchDeferredIcmEvent() {
+    if (fIcmEventsBlocked) {
+        return;
+    }
     bool dispatched = false;
     while (fDeferredIcmTail != fDeferredIcmHead) {
         uint8_t idx = fDeferredIcmTail;
@@ -1853,6 +1856,8 @@ void OpenUSB4::dispatchDeferredIcmEvent() {
         if (fHotPlugTimer) {
             fHotPlugTimer->setTimeoutMS(80);
         }
+    } else if (fLinkDiagDirty && fHotPlugTimer) {
+        fHotPlugTimer->setTimeoutMS(300);
     }
 }
 
@@ -2260,27 +2265,29 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
             sendNotifyAck(route);
         }
         fLinkDiagDirty = true;
-        if (fHotPlugTimer) {
-            fHotPlugTimer->setTimeoutMS(80);
-        }
-        if (route == 0 && port > 0) {
-            for (uint8_t i = 0; i < fPortCount; i++) {
-                USB4PortSlot *slot = &fPorts[i];
-                if (slot->lane0Port != port && slot->lane1Port != port) {
-                    continue;
-                }
-                if (fHotPlugTimer) {
-                    if (!unplug && !slot->tunnelActive && !slot->xdomainActive) {
-                        fPendingProbeMask |= (1U << i);
-                        slot->hotPlugRetries = 0;
-                        fHotPlugTimer->setTimeoutMS(250);
-                    } else if (unplug && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
-                        // Match either lane0 or lane1 unplug event to cleanly tear down PCIe or XDomain
-                        fPendingProbeMask |= (1U << i);
-                        fHotPlugTimer->setTimeoutMS(100);
+        if (!fIcmEventsBlocked) {
+            if (fHotPlugTimer) {
+                fHotPlugTimer->setTimeoutMS(80);
+            }
+            if (route == 0 && port > 0) {
+                for (uint8_t i = 0; i < fPortCount; i++) {
+                    USB4PortSlot *slot = &fPorts[i];
+                    if (slot->lane0Port != port && slot->lane1Port != port) {
+                        continue;
                     }
+                    if (fHotPlugTimer) {
+                        if (!unplug && !slot->tunnelActive && !slot->xdomainActive) {
+                            fPendingProbeMask |= (1U << i);
+                            slot->hotPlugRetries = 0;
+                            fHotPlugTimer->setTimeoutMS(250);
+                        } else if (unplug && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
+                            // Match either lane0 or lane1 unplug event to cleanly tear down PCIe or XDomain
+                            fPendingProbeMask |= (1U << i);
+                            fHotPlugTimer->setTimeoutMS(100);
+                        }
+                    }
+                    break;
                 }
-                break;
             }
         }
     } else if (pdf == kUSB4PkgError && wordCount >= 3) {
@@ -2315,10 +2322,10 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
             }
         } else {
             icmHandleEvent(hostWords, n);
-        }
-        fLinkDiagDirty = true;
-        if (fHotPlugTimer) {
-            fHotPlugTimer->setTimeoutMS(80);
+            fLinkDiagDirty = true;
+            if (fHotPlugTimer) {
+                fHotPlugTimer->setTimeoutMS(80);
+            }
         }
     } else if (pdf == kUSB4PkgXDomainReq || pdf == kUSB4PkgXDomainResp) {
         bool isReq = (pdf == kUSB4PkgXDomainReq);
@@ -4251,9 +4258,11 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             }
         }
     }
-    if (retry && fHotPlugTimer) {
+    if (retry) {
         fLinkDiagDirty = true;
-        fHotPlugTimer->setTimeoutMS(300);
+        if (fHotPlugTimer && !fIcmEventsBlocked) {
+            fHotPlugTimer->setTimeoutMS(300);
+        }
     }
 }
 
@@ -5452,7 +5461,7 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
 
 void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
-    if (!self || !self->fRingsStarted) {
+    if (!self || !self->fRingsStarted || self->fIcmEventsBlocked) {
         return;
     }
     bool diagWasDirty = self->fLinkDiagDirty;
