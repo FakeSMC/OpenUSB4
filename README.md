@@ -66,10 +66,11 @@ Not supported yet: **10th Gen Ice Lake** (`8a17`/`8a0d`, excluded because Apple'
 | `-openusb4_off` | Completely skips loading OpenUSB4 (emergency kill switch; legacy `-lnlusb4_off` also works). |
 | `-openusb4_nonet` | Disables the Thunderbolt Bridge (`bridge0`) virtual Ethernet device while keeping USB4 PCIe tunneling. |
 | `-openusb4_noe2e` | Disables NHI hardware E2E flow control (`TBNET_E2E`) on the ThunderboltIP RX ring (enabled by default). |
+| `-openusb4_nobridge` | Disables the pre-`IOPCIConfigurator` automatic `PCI-Thunderbolt` DeviceTree injection for discrete Maple Ridge controllers. |
 
 ## Known notes
 
-- **Discrete Maple Ridge SSDT note**: Onboard laptop/desktop Maple Ridge controllers (`8086:1137`) generally work without any extra Thunderbolt SSDT. If you use an existing desktop Maple Ridge add-in card SSDT that spoofs `NHI0` as Titan Ridge (`device-id = 0x15eb` / `class-code`) to load Apple's `AppleThunderboltNHI`, remove `device-id` and `class-code` from `NHI0._DSM` (while keeping your `UPSB`/`DSB*`/`XHC*` hot-plug properties) so `OpenUSB4` binds to the real `8086:1137` device.
+- **Discrete Maple Ridge — zero Thunderbolt SSDT**: `OpenUSB4` includes a pure-IOKit pre-`IOPCIConfigurator` hook (`OpenUSB4BridgePrep`) that automatically locates discrete Maple Ridge (`8086:1136`/`1133`) on any PCIe slot and injects `PCI-Thunderbolt = 1` (plus `PCIHotplugCapable = 0` on the internal xHCI bridge) into `IODeviceTree` before `AppleACPIPCI` starts. Desktop add-in cards and onboard Maple Ridge controllers work with **no Thunderbolt SSDT** (just disable any legacy Titan Ridge `0x15eb` spoof SSDT so Apple's `AppleThunderboltNHI` does not load). Existing BIOS/SSDT `PCI-Thunderbolt` configurations are automatically detected and left untouched.
 - **Tiger Lake ICM first-link idle ping**: On 11th Gen Tiger Lake (ICM firmware), the first link after boot sees ~`5.5 ms` idle ping (0% loss; drops to ~`0.4 ms` under load / `18.3 Gbps`). Replugging the cable once brings idle ping down to ~`0.5 ms`. SW CM platforms (12th Gen+) are unaffected.
 - **NullMoth NVIDIA driver compatibility**: When an NVIDIA dGPU shares the `PC00` root bridge with Thunderbolt, `IOPCIFamily` bridge reconfiguration on hot-plug/wake can trigger a NullMoth CE hang ([nullmoth/nvidia-macos-driver#769](https://github.com/nullmoth/nvidia-macos-driver/issues/769)).
 - **ExpressCard menu bar icon**: macOS may show the native ExpressCard eject icon when a hot-pluggable PCIe NVMe is attached; hold `⌘` and drag it off the menu bar to hide it.

@@ -5293,7 +5293,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.10.0");
+    LOG("start: OpenUSB4 v0.11.0");
 
     if (!super::start(provider)) {
         return false;
