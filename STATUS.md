@@ -4,6 +4,8 @@
 > **适用基线**：macOS 26.7.3 Tahoe（`Darwin 25.6.0`），OpenCore 1.0.8，SMBIOS `MacBookPro16,2`  
 > **说明**：本文件供总仓 `H3C-MegaBook-Hackintosh` 按 `SYNC_GUIDE.md` 读取汇总，本模块未直接修改或推送总仓，也未触碰任何 macOS 系统目录 / AuxKC。
 >
+> **v0.11.1（修复冷启动与唤醒 `cfgRead`/`cfgWrite` 误丢弃 ICM 固件事件包）**：`cfgRead()` 与 `cfgWrite()` 在校验 USB4 CRC-32C 之前优先转发 `PDF=10`（`kUSB4PkgIcmEvent`，固件事件本身不带 USB4 CRC-32C），解决冷启动与唤醒后 `ICM_EVENT_DEVICE_CONNECTED` 在枚举配置读取窗口内被静默丢弃的问题（彻底解决雷电 3 扩展坞冷启动未拔插时不显示真名/真实 VID/DID/UID 的问题，Issue #6 `@FakeSMC`）。
+>
 > **v0.11.0（独立 Maple Ridge 零 SSDT 自动注入 + 雷电 3 下游设备显示与唤醒修复）**：
 > - 新增纯 IOKit 预配置钩子 `OpenUSB4BridgePrep`（[BridgePrep.cpp](BridgePrep.cpp)，`IOACPIPlatformDevice` `PNP0A08`/`PNP0A03` `IOProbeScore = 10000`、`OSBundleRequired = Root`），抢在 `AppleACPIPCI` / `IOPCIConfigurator` 启动前只读扫描 PCI 桥，自动定位任意插槽下的独立 Maple Ridge `UPSB`（`8086:1136`/`1133`）并向 `IODeviceTree` 注入 `PCI-Thunderbolt = 1` 及内部 xHCI 桥（`8086:1138`/`1135`）的 `PCIHotplugCapable = 0`，随后始终返回 `nullptr` 交还 `AppleACPIPCI`（已有 `PCI-Thunderbolt` 时自动跳过；新增 `-openusb4_nobridge` 应急开关）。已在 Lunar Lake（`ok_no_maple_ridge (pre_pci=1)` 零回归）与 MSI Z590 Maple Ridge 桌面扩展卡（`@jzrodriguez98` 禁用整个 `SSDT-THB4-RP21` 后 `found=1 injected=1 last_rp=1b.4 upsb=0x1136 xhci_dsb=2`、双口热插拔/换口、`IOPCITunnelled = Yes`、USB 与 `bridge0` 全部正常）双端实机验证通过。
 > - 修复 Issue #6（`@FakeSMC`）反馈的两个雷电 3 下游设备显示问题：新增 `IOThunderboltSwitchType4` 上报类使 TB3 外设（`ver < 0x10`）在系统信息中原生显示 `Mode: Thunderbolt 3`（不再显示 `Unknown Thunderbolt Version`）；并在睡眠唤醒后完整保留缓存的 TB3 真实 `VID`/`DID`/`UID`（不再被 `0x8086:0x15D3` 或无效 `ROUTER_CS_7..8` 覆盖，仅在真实拔出时清空）。

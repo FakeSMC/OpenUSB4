@@ -2011,59 +2011,65 @@ bool OpenUSB4::cfgRead(uint64_t route, uint8_t space, uint8_t port, uint16_t off
             const uint8_t *rxBuf = fRxBufVirt + static_cast<size_t>(idx) * CTRL_FRAME_SIZE;
 
             bool matched = false;
-            if (len >= 16 && (len % 4) == 0 && len <= CTRL_FRAME_SIZE) {
-                uint32_t calcCrc = usb4Crc32c(rxBuf, len - 4);
-                uint32_t pktCrc = 0;
-                memcpy(&pktCrc, rxBuf + len - 4, 4);
-                pktCrc = OSSwapBigToHostInt32(pktCrc);
-
+            if (len >= 12 && (len % 4) == 0 && len <= CTRL_FRAME_SIZE) {
                 const uint32_t *beWords = reinterpret_cast<const uint32_t *>(rxBuf);
                 uint32_t wordsNoCrc = (len / 4) - 1;
 
-                if (calcCrc != pktCrc) {
-                    snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "crc pdf=%u len=%u", pdf, len);
-                    LOG("cfgRead: CRC mismatch pdf=%u len=%u calc=0x%08x pkt=0x%08x",
-                        pdf, len, calcCrc, pktCrc);
-                } else if (pdf == kUSB4PkgRead && wordsNoCrc == static_cast<uint32_t>(3 + dwordCount)) {
-                    uint32_t rDw0 = OSSwapBigToHostInt32(beWords[0]);
-                    uint32_t rDw1 = OSSwapBigToHostInt32(beWords[1]);
-                    uint32_t rAddr = OSSwapBigToHostInt32(beWords[2]);
-                    // Hardware sets rAddr.port [24:19] to sender's upstream port, so mask port bits
-                    if ((rDw0 & 0x3fffffU) == routeHi && rDw1 == routeLo &&
-                        (rAddr & addrMaskNoPort) == (addrWord & addrMaskNoPort)) {
-                        if (outRespPort) {
-                            *outRespPort = static_cast<uint8_t>((rAddr >> 19) & 0x3fU);
+                if (pdf == kUSB4PkgIcmEvent) {
+                    // ICM firmware events (PDF=10) do not carry a USB4 CRC-32C;
+                    // forward before CRC validation (matches Linux ctl.c & drainRxRing).
+                    handleAsyncPacket(pdf, beWords, wordsNoCrc);
+                } else if (len >= 16) {
+                    uint32_t calcCrc = usb4Crc32c(rxBuf, len - 4);
+                    uint32_t pktCrc = 0;
+                    memcpy(&pktCrc, rxBuf + len - 4, 4);
+                    pktCrc = OSSwapBigToHostInt32(pktCrc);
+
+                    if (calcCrc != pktCrc) {
+                        snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "crc pdf=%u len=%u", pdf, len);
+                        LOG("cfgRead: CRC mismatch pdf=%u len=%u calc=0x%08x pkt=0x%08x",
+                            pdf, len, calcCrc, pktCrc);
+                    } else if (pdf == kUSB4PkgRead && wordsNoCrc == static_cast<uint32_t>(3 + dwordCount)) {
+                        uint32_t rDw0 = OSSwapBigToHostInt32(beWords[0]);
+                        uint32_t rDw1 = OSSwapBigToHostInt32(beWords[1]);
+                        uint32_t rAddr = OSSwapBigToHostInt32(beWords[2]);
+                        // Hardware sets rAddr.port [24:19] to sender's upstream port, so mask port bits
+                        if ((rDw0 & 0x3fffffU) == routeHi && rDw1 == routeLo &&
+                            (rAddr & addrMaskNoPort) == (addrWord & addrMaskNoPort)) {
+                            if (outRespPort) {
+                                *outRespPort = static_cast<uint8_t>((rAddr >> 19) & 0x3fU);
+                            }
+                            for (uint8_t i = 0; i < dwordCount; i++) {
+                                outHostDwords[i] = OSSwapBigToHostInt32(beWords[3 + i]);
+                            }
+                            matched = true;
+                            snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "ok");
+                        } else {
+                            snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "mismatch r=%08x:%08x a=%08x e=%08x",
+                                     rDw0, rDw1, rAddr, addrWord);
+                            LOG("cfgRead: read resp mismatch rAddr=0x%08x exp=0x%08x", rAddr, addrWord);
                         }
-                        for (uint8_t i = 0; i < dwordCount; i++) {
-                            outHostDwords[i] = OSSwapBigToHostInt32(beWords[3 + i]);
+                    } else if (pdf == kUSB4PkgError && wordsNoCrc >= 3) {
+                        uint32_t eDw0 = OSSwapBigToHostInt32(beWords[0]);
+                        uint32_t eDw1 = OSSwapBigToHostInt32(beWords[1]);
+                        uint32_t errDw2 = OSSwapBigToHostInt32(beWords[2]);
+                        uint64_t eRoute = (static_cast<uint64_t>(eDw0 & 0x3fffffU) << 32) | eDw1;
+                        uint8_t errPort = static_cast<uint8_t>((errDw2 >> 8) & 0x3fU);
+                        bool forThisReq = (eRoute == route) ||
+                                          (route != 0 && eRoute == 0 &&
+                                           (errPort == static_cast<uint8_t>(route & 0x3fULL) || errPort == 0));
+                        if (forThisReq) {
+                            snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "err r=0x%llx dw2=0x%08x",
+                                     (unsigned long long)eRoute, errDw2);
+                            LOG("cfgRead: error packet route=0x%llx eRoute=0x%llx port=%u space=%u off=0x%x err=0x%08x",
+                                (unsigned long long)route, (unsigned long long)eRoute, port, space, offset, errDw2);
+                            repostRxSlot(idx);
+                            return false;
                         }
-                        matched = true;
-                        snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "ok");
+                        handleAsyncPacket(pdf, beWords, wordsNoCrc);
                     } else {
-                        snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "mismatch r=%08x:%08x a=%08x e=%08x",
-                                 rDw0, rDw1, rAddr, addrWord);
-                        LOG("cfgRead: read resp mismatch rAddr=0x%08x exp=0x%08x", rAddr, addrWord);
+                        handleAsyncPacket(pdf, beWords, wordsNoCrc);
                     }
-                } else if (pdf == kUSB4PkgError && wordsNoCrc >= 3) {
-                    uint32_t eDw0 = OSSwapBigToHostInt32(beWords[0]);
-                    uint32_t eDw1 = OSSwapBigToHostInt32(beWords[1]);
-                    uint32_t errDw2 = OSSwapBigToHostInt32(beWords[2]);
-                    uint64_t eRoute = (static_cast<uint64_t>(eDw0 & 0x3fffffU) << 32) | eDw1;
-                    uint8_t errPort = static_cast<uint8_t>((errDw2 >> 8) & 0x3fU);
-                    bool forThisReq = (eRoute == route) ||
-                                      (route != 0 && eRoute == 0 &&
-                                       (errPort == static_cast<uint8_t>(route & 0x3fULL) || errPort == 0));
-                    if (forThisReq) {
-                        snprintf(fLastCfgDiag, sizeof(fLastCfgDiag), "err r=0x%llx dw2=0x%08x",
-                                 (unsigned long long)eRoute, errDw2);
-                        LOG("cfgRead: error packet route=0x%llx eRoute=0x%llx port=%u space=%u off=0x%x err=0x%08x",
-                            (unsigned long long)route, (unsigned long long)eRoute, port, space, offset, errDw2);
-                        repostRxSlot(idx);
-                        return false;
-                    }
-                    handleAsyncPacket(pdf, beWords, wordsNoCrc);
-                } else {
-                    handleAsyncPacket(pdf, beWords, wordsNoCrc);
                 }
             }
 
@@ -2119,36 +2125,40 @@ bool OpenUSB4::cfgWrite(uint64_t route, uint8_t space, uint8_t port, uint16_t of
             const uint8_t *rxBuf = fRxBufVirt + static_cast<size_t>(idx) * CTRL_FRAME_SIZE;
 
             bool matched = false;
-            if (len >= 16 && (len % 4) == 0 && len <= CTRL_FRAME_SIZE) {
-                uint32_t calcCrc = usb4Crc32c(rxBuf, len - 4);
-                uint32_t pktCrc = 0;
-                memcpy(&pktCrc, rxBuf + len - 4, 4);
-                pktCrc = OSSwapBigToHostInt32(pktCrc);
-
+            if (len >= 12 && (len % 4) == 0 && len <= CTRL_FRAME_SIZE) {
                 const uint32_t *beWords = reinterpret_cast<const uint32_t *>(rxBuf);
                 uint32_t wordsNoCrc = (len / 4) - 1;
 
-                if (calcCrc != pktCrc) {
-                    LOG("cfgWrite: CRC mismatch pdf=%u len=%u calc=0x%08x pkt=0x%08x",
-                        pdf, len, calcCrc, pktCrc);
-                } else if (pdf == kUSB4PkgWrite && wordsNoCrc == 3) {
-                    uint32_t rDw0 = OSSwapBigToHostInt32(beWords[0]);
-                    uint32_t rDw1 = OSSwapBigToHostInt32(beWords[1]);
-                    uint32_t rAddr = OSSwapBigToHostInt32(beWords[2]);
-                    if ((rDw0 & 0x3fffffU) == routeHi && rDw1 == routeLo &&
-                        (rAddr & addrMaskNoPort) == (addrWord & addrMaskNoPort)) {
-                        matched = true;
-                    } else {
-                        LOG("cfgWrite: resp mismatch rAddr=0x%08x exp=0x%08x", rAddr, addrWord);
-                    }
-                } else if (pdf == kUSB4PkgError && wordsNoCrc >= 3) {
-                    uint32_t errDw2 = OSSwapBigToHostInt32(beWords[2]);
-                    LOG("cfgWrite: error packet route=0x%llx port=%u space=%u off=0x%x err=0x%08x",
-                        (unsigned long long)route, port, space, offset, errDw2);
-                    repostRxSlot(idx);
-                    return false;
-                } else {
+                if (pdf == kUSB4PkgIcmEvent) {
                     handleAsyncPacket(pdf, beWords, wordsNoCrc);
+                } else if (len >= 16) {
+                    uint32_t calcCrc = usb4Crc32c(rxBuf, len - 4);
+                    uint32_t pktCrc = 0;
+                    memcpy(&pktCrc, rxBuf + len - 4, 4);
+                    pktCrc = OSSwapBigToHostInt32(pktCrc);
+
+                    if (calcCrc != pktCrc) {
+                        LOG("cfgWrite: CRC mismatch pdf=%u len=%u calc=0x%08x pkt=0x%08x",
+                            pdf, len, calcCrc, pktCrc);
+                    } else if (pdf == kUSB4PkgWrite && wordsNoCrc == 3) {
+                        uint32_t rDw0 = OSSwapBigToHostInt32(beWords[0]);
+                        uint32_t rDw1 = OSSwapBigToHostInt32(beWords[1]);
+                        uint32_t rAddr = OSSwapBigToHostInt32(beWords[2]);
+                        if ((rDw0 & 0x3fffffU) == routeHi && rDw1 == routeLo &&
+                            (rAddr & addrMaskNoPort) == (addrWord & addrMaskNoPort)) {
+                            matched = true;
+                        } else {
+                            LOG("cfgWrite: resp mismatch rAddr=0x%08x exp=0x%08x", rAddr, addrWord);
+                        }
+                    } else if (pdf == kUSB4PkgError && wordsNoCrc >= 3) {
+                        uint32_t errDw2 = OSSwapBigToHostInt32(beWords[2]);
+                        LOG("cfgWrite: error packet route=0x%llx port=%u space=%u off=0x%x err=0x%08x",
+                            (unsigned long long)route, port, space, offset, errDw2);
+                        repostRxSlot(idx);
+                        return false;
+                    } else {
+                        handleAsyncPacket(pdf, beWords, wordsNoCrc);
+                    }
                 }
             }
 
@@ -3793,6 +3803,11 @@ void OpenUSB4::icmReportDownstream(const char *why) {
                                     r1.upPort, r1.upLaneCap, 0, 0, vName, mName, repUid);
             slot->icmDsConnected = true;
             slot->icmDsRoute = route1;
+            slot->icmDsRev = repRev;
+            slot->icmDsVer = r1.ver;
+            slot->icmDsUpPort = r1.upPort;
+            slot->icmDsCurSpeed = curSpd ? curSpd : 0x04U;
+            slot->icmDsCurWidth = curW ? curW : 0x01U;
             slot->icmDsProbeTries = 0;
             snprintf(val, sizeof(val),
                      "published (%s) route=0x%llx VID=0x%04x DID=0x%04x rev=0x%02x up=%u ver=0x%02x spd=0x%x w=%u drom=%u v=\"%s\" m=\"%s\"",
@@ -5293,7 +5308,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 bool OpenUSB4::start(IOService *provider) {
-    LOG("start: OpenUSB4 v0.11.0");
+    LOG("start: OpenUSB4 v0.11.1");
 
     if (!super::start(provider)) {
         return false;
