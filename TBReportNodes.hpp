@@ -46,6 +46,12 @@ public:
     bool init(OSDictionary *dict = nullptr) override;
 };
 
+class IOThunderboltSwitchType4 : public IOThunderboltSwitch {
+    OSDeclareDefaultStructors(IOThunderboltSwitchType4)
+public:
+    bool init(OSDictionary *dict = nullptr) override;
+};
+
 class IOThunderboltPort : public IOService {
     OSDeclareDefaultStructors(IOThunderboltPort)
 public:
@@ -62,7 +68,7 @@ void tbSetPortLinkProperties(IOThunderboltPort *portNode,
                              uint32_t supWidth,
                              uint32_t curSpeed,
                              uint32_t curWidth);
-void tbSetSwitchProperties(IOThunderboltSwitchUSB4 *swNode,
+void tbSetSwitchProperties(IOThunderboltSwitch *swNode,
                            uint32_t depth,
                            uint64_t route,
                            uint64_t uid,

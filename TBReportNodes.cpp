@@ -7,6 +7,7 @@ OSDefineMetaClassAndStructors(IOThunderboltLocalNode, IOService)
 OSDefineMetaClassAndStructors(IOThunderboltSwitch, IOService)
 OSDefineMetaClassAndStructors(IOThunderboltSwitchOS, IOThunderboltSwitch)
 OSDefineMetaClassAndStructors(IOThunderboltSwitchUSB4, IOThunderboltSwitchOS)
+OSDefineMetaClassAndStructors(IOThunderboltSwitchType4, IOThunderboltSwitch)
 OSDefineMetaClassAndStructors(IOThunderboltPort, IOService)
 
 bool IOThunderboltController::init(OSDictionary *dict) {
@@ -27,6 +28,10 @@ bool IOThunderboltSwitchOS::init(OSDictionary *dict) {
 
 bool IOThunderboltSwitchUSB4::init(OSDictionary *dict) {
     return IOThunderboltSwitchOS::init(dict);
+}
+
+bool IOThunderboltSwitchType4::init(OSDictionary *dict) {
+    return IOThunderboltSwitch::init(dict);
 }
 
 bool IOThunderboltPort::init(OSDictionary *dict) {
@@ -85,7 +90,7 @@ void tbSetPortLinkProperties(IOThunderboltPort *portNode,
     portNode->setProperty("Current Link Width", static_cast<unsigned long long>(curWidth), 32);
 }
 
-void tbSetSwitchProperties(IOThunderboltSwitchUSB4 *swNode,
+void tbSetSwitchProperties(IOThunderboltSwitch *swNode,
                            uint32_t depth,
                            uint64_t route,
                            uint64_t uid,
