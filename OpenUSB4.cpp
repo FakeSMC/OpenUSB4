@@ -2098,6 +2098,72 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                     }
                 }
             }
+        } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
+            // Depth 2 daisy-chain device (e.g. TB3 device behind a TB3/USB4 dock):
+            // cache firmware ep_name/VSS/ep_uuid metadata so TB3 routers (which have no
+            // USB4 DROM and expose raw Intel silicon IDs in ROUTER_CS_0) report their
+            // real vendor/model name, VID/DID, and UID in System Information.
+            USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+            if (slot) {
+                bool isNewDs2 = (slot->icmDs2Route != route);
+                if (isNewDs2) {
+                    slot->icmDs2HasEventIds = false;
+                    slot->icmDs2Vid = 0;
+                    slot->icmDs2Did = 0;
+                    slot->icmDs2Uid = 0;
+                    slot->icmDs2VendorName[0] = '\0';
+                    slot->icmDs2ModelName[0] = '\0';
+                }
+                slot->icmDs2Route = route;
+                if (epInfo.hasVss) {
+                    slot->icmDs2HasEventIds = true;
+                    slot->icmDs2Vid = epInfo.vssVendor;
+                    slot->icmDs2Did = epInfo.vssModel;
+                }
+                if (epInfo.vendorName[0] != '\0') {
+                    snprintf(slot->icmDs2VendorName, sizeof(slot->icmDs2VendorName), "%s", epInfo.vendorName);
+                }
+                if (epInfo.modelName[0] != '\0') {
+                    snprintf(slot->icmDs2ModelName, sizeof(slot->icmDs2ModelName), "%s", epInfo.modelName);
+                }
+                if (slot->icmDs2Uid == 0) {
+                    uint64_t evUid = (static_cast<uint64_t>(w[2]) << 32) | w[1];
+                    if (evUid != 0 && evUid != 0xffffffffffffffffULL) {
+                        slot->icmDs2Uid = evUid;
+                    }
+                }
+                // If icmReportSecondHop() already published this Depth 2 switch before
+                // DEVICE_CONNECTED arrived (e.g. cold boot ICM_Init), update it in place.
+                if (slot->ds2SwitchNode && slot->ds2Route == route) {
+                    bool isTb3Node = (OSDynamicCast(IOThunderboltSwitchType4, slot->ds2SwitchNode) != nullptr);
+                    if (slot->icmDs2VendorName[0] != '\0') {
+                        slot->ds2SwitchNode->setProperty("Device Vendor Name", slot->icmDs2VendorName);
+                    }
+                    if (slot->icmDs2ModelName[0] != '\0') {
+                        slot->ds2SwitchNode->setProperty("Device Model Name", slot->icmDs2ModelName);
+                    }
+                    if (isTb3Node) {
+                        if (slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) {
+                            slot->ds2SwitchNode->setProperty("Vendor ID", static_cast<unsigned long long>(slot->icmDs2Vid), 32);
+                            slot->ds2SwitchNode->setProperty("Device Vendor ID", static_cast<unsigned long long>(slot->icmDs2Vid), 32);
+                            slot->ds2SwitchNode->setProperty("Device ID", static_cast<unsigned long long>(slot->icmDs2Did), 32);
+                            slot->ds2SwitchNode->setProperty("Device Model ID", static_cast<unsigned long long>(slot->icmDs2Did), 32);
+                        }
+                        if (slot->icmDs2Uid != 0) {
+                            slot->ds2SwitchNode->setProperty("UID", static_cast<unsigned long long>(slot->icmDs2Uid), 64);
+                        }
+                    }
+                    char ds2Key[40], ds2Val[224];
+                    snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+                    snprintf(ds2Val, sizeof(ds2Val),
+                             "updated (ICM_Event) route=0x%llx VID=0x%04x DID=0x%04x v=\"%s\" m=\"%s\"",
+                             (unsigned long long)route,
+                             slot->icmDs2Vid, slot->icmDs2Did,
+                             slot->icmDs2VendorName, slot->icmDs2ModelName);
+                    setProperty(ds2Key, ds2Val);
+                    bumpTbGeneration();
+                }
+            }
         }
         // ICM firmware owns link/tunnel setup; SW CM probe path is not used here.
     } else if (code == USB4_ICM_EVENT_DEVICE_DISCONNECTED && wordCount >= (ar ? 2U : 3U)) {
@@ -2138,7 +2204,29 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDsDid = 0;
                 slot->icmDsVendorName[0] = '\0';
                 slot->icmDsModelName[0] = '\0';
+                slot->icmDs2HasEventIds = false;
+                slot->icmDs2Route = 0;
+                slot->icmDs2Uid = 0;
+                slot->icmDs2Vid = 0;
+                slot->icmDs2Did = 0;
+                slot->icmDs2VendorName[0] = '\0';
+                slot->icmDs2ModelName[0] = '\0';
                 removeDownstreamTbNode(slot);
+            }
+        } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
+            USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+            if (slot && (slot->icmDs2Route == route || slot->ds2Route == route)) {
+                slot->icmDs2HasEventIds = false;
+                slot->icmDs2Route = 0;
+                slot->icmDs2Uid = 0;
+                slot->icmDs2Vid = 0;
+                slot->icmDs2Did = 0;
+                slot->icmDs2VendorName[0] = '\0';
+                slot->icmDs2ModelName[0] = '\0';
+                removeDownstream2TbNode(slot);
+                char ds2Key[40];
+                snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+                setProperty(ds2Key, "removed (ICM_Event)");
             }
         }
     } else if (code == USB4_ICM_EVENT_RTD3_VETO && wordCount >= 2) {
@@ -4033,12 +4121,20 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
         removeDownstream2TbNode(slot);
         return;
     }
-    uint16_t repVid = r2->dromVendorId ? r2->dromVendorId : r2->vid;
-    uint16_t repDid = r2->dromVendorId ? r2->dromModelId  : r2->did;
+    const bool useCachedDs2 = (slot->icmDs2Route == route2);
+    const bool useCachedTb3 = (useCachedDs2 && !isUsb4 && !r2->hasDrom);
+    uint16_t repVid = r2->dromVendorId ? r2->dromVendorId
+                    : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) ? slot->icmDs2Vid : r2->vid);
+    uint16_t repDid = r2->dromVendorId ? r2->dromModelId
+                    : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Did != 0) ? slot->icmDs2Did : r2->did);
     uint8_t  repRev = r2->hasDromRev   ? r2->dromModelRev : r2->rev;
-    const char *vName = (r2->vendorName[0] != '\0') ? r2->vendorName : tbLookupVendorName(repVid);
-    const char *mName = (r2->modelName[0] != '\0')  ? r2->modelName  : tbLookupModelName(repVid, repDid);
-    uint64_t uid = readRouterUID(route2, repVid, repDid, (r2->upLaneCap != 0 && isUsb4));
+    const char *vName = (r2->vendorName[0] != '\0') ? r2->vendorName
+                      : ((useCachedDs2 && slot->icmDs2VendorName[0] != '\0') ? slot->icmDs2VendorName : tbLookupVendorName(repVid));
+    const char *mName = (r2->modelName[0] != '\0')  ? r2->modelName
+                      : ((useCachedDs2 && slot->icmDs2ModelName[0] != '\0')  ? slot->icmDs2ModelName  : tbLookupModelName(repVid, repDid));
+    uint64_t uid = (useCachedTb3 && slot->icmDs2Uid != 0)
+                 ? slot->icmDs2Uid
+                 : readRouterUID(route2, repVid, repDid, (r2->upLaneCap != 0 && isUsb4));
     uint32_t reportVer = isUsb4 ? 0x20U : 0x03U;
     sw->setName(isUsb4 ? "IOThunderboltSwitchUSB4" : "IOThunderboltSwitchType4");
     tbSetSwitchProperties(sw, 2, route2, uid, repVid, repDid, repRev, reportVer, r2->upPort,
@@ -4105,6 +4201,15 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
         if (slot->ds2SwitchNode) {
             removeDownstream2TbNode(slot);
         }
+        if (!training) {
+            slot->icmDs2HasEventIds = false;
+            slot->icmDs2Route = 0;
+            slot->icmDs2Uid = 0;
+            slot->icmDs2Vid = 0;
+            slot->icmDs2Did = 0;
+            slot->icmDs2VendorName[0] = '\0';
+            slot->icmDs2ModelName[0] = '\0';
+        }
         setProperty(key, training ? "none_training" : "none");
         return training;
     }
@@ -4121,12 +4226,20 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
         return true;
     }
     publishDownstream2TbNode(slot, route2, child, childLaneCap, &r2);
+    const bool useCachedDs2 = (slot->icmDs2Route == route2);
+    const bool useCachedTb3 = (useCachedDs2 && r2.ver < 0x10U && !r2.hasDrom);
+    uint16_t diagVid = r2.dromVendorId ? r2.dromVendorId
+                     : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) ? slot->icmDs2Vid : r2.vid);
+    uint16_t diagDid = r2.dromVendorId ? r2.dromModelId
+                     : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Did != 0) ? slot->icmDs2Did : r2.did);
+    const char *diagV = (r2.vendorName[0] != '\0') ? r2.vendorName
+                      : (useCachedDs2 ? slot->icmDs2VendorName : "");
+    const char *diagM = (r2.modelName[0] != '\0') ? r2.modelName
+                      : (useCachedDs2 ? slot->icmDs2ModelName : "");
     snprintf(val, sizeof(val),
              "published route=0x%llx via_port=%u VID=0x%04x DID=0x%04x up=%u ver=0x%02x drom=%u v=\"%s\" m=\"%s\"",
-             (unsigned long long)route2, child,
-             r2.dromVendorId ? r2.dromVendorId : r2.vid,
-             r2.dromVendorId ? r2.dromModelId  : r2.did,
-             r2.upPort, r2.ver, r2.hasDrom ? 1 : 0, r2.vendorName, r2.modelName);
+             (unsigned long long)route2, child, diagVid, diagDid,
+             r2.upPort, r2.ver, r2.hasDrom ? 1 : 0, diagV, diagM);
     setProperty(key, val);
     return false;
 }
@@ -4170,6 +4283,13 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDsDid = 0;
             slot->icmDsVendorName[0] = '\0';
             slot->icmDsModelName[0] = '\0';
+            slot->icmDs2HasEventIds = false;
+            slot->icmDs2Route = 0;
+            slot->icmDs2Uid = 0;
+            slot->icmDs2Vid = 0;
+            slot->icmDs2Did = 0;
+            slot->icmDs2VendorName[0] = '\0';
+            slot->icmDs2ModelName[0] = '\0';
             slot->icmDsProbeTries = 0;
             if (st == 1U && slot->hotPlugRetries < 6) { // TRAINING: look again shortly
                 slot->hotPlugRetries++;

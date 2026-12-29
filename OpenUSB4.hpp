@@ -101,6 +101,15 @@ struct USB4PortSlot {
     uint64_t                 ds2Route;
     uint8_t                  ds2Port;           // lane 0 port on router 1 leading to router 2
     uint8_t                  icmDsProbeTries;   // failed first-hop header reads since link-up
+
+    // Firmware ICM Depth-2 (daisy-chain) event metadata cache (read-only reporting)
+    bool                     icmDs2HasEventIds;
+    uint64_t                 icmDs2Route;
+    uint64_t                 icmDs2Uid;
+    uint16_t                 icmDs2Vid;
+    uint16_t                 icmDs2Did;
+    char                     icmDs2VendorName[64];
+    char                     icmDs2ModelName[64];
 };
 
 class OpenUSB4 : public IOService {
