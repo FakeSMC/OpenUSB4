@@ -2057,7 +2057,7 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                     slot->icmDsVid = 0;
                     slot->icmDsDid = 0;
                     slot->icmDsRev = 0;
-                    slot->icmDsVer = (!ar && fHostVer >= 0x10U) ? 0x20U : 0x03U;
+                    slot->icmDsVer = (!ar && usb4VersionIsUsb4(fHostVer)) ? 0x20U : 0x03U;
                     slot->icmDsUpPort = 1;
                     slot->icmDsUid = 0;
                     slot->icmDsVendorName[0] = '\0';
@@ -3532,7 +3532,7 @@ void OpenUSB4::publishHostTbTopology(uint16_t vid, uint16_t did, uint8_t rev,
         return;
     }
     fTbRootSwitch->setName("IOThunderboltSwitchUSB4");
-    uint32_t reportVer = (hrVer >= 0x10U) ? 0x20U : 0x03U; // 0x20 => "Thunderbolt/USB4 Bus"
+    uint32_t reportVer = usb4VersionIsUsb4(hrVer) ? 0x20U : 0x03U; // 0x20 => "Thunderbolt/USB4 Bus"
     tbSetSwitchProperties(fTbRootSwitch, 0, 0, hostUid, vid, did, rev,
                           reportVer, upPort,
                           tbLookupVendorName(vid), tbLookupModelName(vid, did));
@@ -3618,7 +3618,7 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                             dsCurSpd0, dsCurW0, dsCurSpd0, dsCurW0);
     slot->dsLinkPortNode = linkPort;
 
-    const bool isUsb4 = (dsVer >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(dsVer);
     IOThunderboltSwitch *dsSw = isUsb4
         ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
         : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
@@ -3675,7 +3675,7 @@ void OpenUSB4::publishIcmDownstreamTbNode(USB4PortSlot *slot) {
     tbSetPortLinkProperties(slot->dsLinkPortNode, upPort, 0, 1,
                             curSpd, curW, curSpd, curW, maxSupSpd);
 
-    const bool isUsb4 = (slot->icmDsVer >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(slot->icmDsVer);
     if (slot->dsSwitchNode) {
         bool curIsUsb4 = (OSDynamicCast(IOThunderboltSwitchUSB4, slot->dsSwitchNode) != nullptr);
         if (curIsUsb4 != isUsb4) {
@@ -3733,10 +3733,11 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         uint8_t  rev = static_cast<uint8_t>((dsSw[1] >> 24) & 0xffU);
         uint8_t  ver = static_cast<uint8_t>((dsSw[4] >> 24) & 0xffU);
         if (vid != 0 && vid != 0xffffU) {
-            // For TB3 routers (ver < 0x10), ROUTER_CS_0 holds Intel silicon IDs
-            // (e.g. 0x8086:0x15D3) rather than product Vendor/Model IDs; preserve
-            // the real DROM VSS IDs already delivered by ICM_EVENT_DEVICE_CONNECTED.
-            if (!slot->icmDsHasEventIds || ver >= 0x10U) {
+            // For pre-USB4 TB3 routers (USB4 major == 0, including Alpine Ridge ver=0x02
+            // and Titan Ridge ver=0x10), ROUTER_CS_0 holds Intel silicon IDs
+            // (e.g. 0x8086:0x15D3 / 0x15EF) rather than product Vendor/Model IDs;
+            // preserve the real DROM VSS IDs delivered by ICM_EVENT_DEVICE_CONNECTED.
+            if (!slot->icmDsHasEventIds || usb4VersionIsUsb4(ver)) {
                 slot->icmDsVid = vid;
                 slot->icmDsDid = did;
             }
@@ -3753,9 +3754,9 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
                 }
             }
         }
-        // Only USB4 routers (ver >= 0x10) expose a 64-bit UID in ROUTER_CS_7..8;
-        // on TB3 routers those registers do not hold the UID (keep ep_uuid UID).
-        if (slot->icmDsVer >= 0x10U) {
+        // Only USB4 routers (USB4 major >= 1, ver >= 0x20) expose a 64-bit UID in
+        // ROUTER_CS_7..8; on TB3 routers (Alpine/Titan Ridge) keep the ep_uuid UID.
+        if (usb4VersionIsUsb4(slot->icmDsVer)) {
             uint32_t uidDw[2] = {0, 0};
             if (cfgRead(slot->icmDsRoute, kUSB4SpaceSwitch, 0, USB4_ROUTER_CS_7, 2, uidDw, 120)) {
                 uint64_t uid = (static_cast<uint64_t>(uidDw[0]) << 32) | uidDw[1];
@@ -3764,7 +3765,7 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
                 }
             }
         }
-        if (fIcmProtoVersion >= 3 && slot->icmDsVer >= 0x10U) {
+        if (fIcmProtoVersion >= 3 && usb4VersionIsUsb4(slot->icmDsVer)) {
             USB4RouterProbe dromProbe;
             bzero(&dromProbe, sizeof(dromProbe));
             dromProbe.ver = slot->icmDsVer;
@@ -3937,7 +3938,7 @@ bool OpenUSB4::icmUsb4DromReadBlock(uint64_t route, uint32_t dwAddr, uint32_t dw
 
 void OpenUSB4::readRouterDromICM(uint64_t route, USB4RouterProbe *out) {
     if (!out || route == 0 || !fIcmMode || fIcmOps == kUSB4IcmOpsAlpineRidge ||
-        fIcmProtoVersion < 3 || out->ver < 0x10U) {
+        fIcmProtoVersion < 3 || !usb4VersionIsUsb4(out->ver)) {
         return;
     }
     // Read the first 16 bytes (4 dwords) to get device_rom_revision & data_len.
@@ -4112,7 +4113,7 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     tbSetPortLinkProperties(link, r2->upPort, 0, 1, curSpd, curW, curSpd, curW);
     slot->ds2LinkPortNode = link;
 
-    const bool isUsb4 = (r2->ver >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(r2->ver);
     IOThunderboltSwitch *sw = isUsb4
         ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
         : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
@@ -4227,7 +4228,7 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
     }
     publishDownstream2TbNode(slot, route2, child, childLaneCap, &r2);
     const bool useCachedDs2 = (slot->icmDs2Route == route2);
-    const bool useCachedTb3 = (useCachedDs2 && r2.ver < 0x10U && !r2.hasDrom);
+    const bool useCachedTb3 = (useCachedDs2 && !usb4VersionIsUsb4(r2.ver) && !r2.hasDrom);
     uint16_t diagVid = r2.dromVendorId ? r2.dromVendorId
                      : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) ? slot->icmDs2Vid : r2.vid);
     uint16_t diagDid = r2.dromVendorId ? r2.dromModelId
@@ -4319,7 +4320,7 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             if (fallbackPublished) {
                 removeDownstreamTbNode(slot);
             }
-            const bool useCachedTb3 = (r1.ver < 0x10U && !r1.hasDrom);
+            const bool useCachedTb3 = (!usb4VersionIsUsb4(r1.ver) && !r1.hasDrom);
             uint16_t repVid = r1.dromVendorId ? r1.dromVendorId
                             : ((useCachedTb3 && slot->icmDsHasEventIds && slot->icmDsVid != 0) ? slot->icmDsVid : r1.vid);
             uint16_t repDid = r1.dromVendorId ? r1.dromModelId
