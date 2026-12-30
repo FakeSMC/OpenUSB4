@@ -140,8 +140,11 @@ private:
     bool     fUseZeroSof;
     bool     fIsDiscrete;
     bool     fIcmMode;
+    bool     fIsIcmPlatform;
     uint8_t  fIcmOps;         // USB4IcmOps (ICL vs Alpine Ridge)
     bool     fNativeUsb4Granted;
+    bool     fWakeSupported;
+    bool     fWakeSupportedPresent;
     bool     fNetEnabled;
     bool     fTbipE2eEnabled;
     uint8_t  fIcmMsiVector;
@@ -208,6 +211,8 @@ private:
     uint8_t  fDeferredIcmHead;
     uint8_t  fDeferredIcmTail;
     bool     fIcmRescanPending; // one-shot ICM_DRIVER_READY rescan (Linux icm_rescan_work)
+    bool     fIcmWakeRecoveryPending;
+    uint8_t  fIcmWakeRetriesLeft;
     // Linux tb_domain_add() holds tb->lock from tb_ctl_start() until
     // icm_start() (root switch + ports enumerated) finishes; ICM event work is
     // queued but not dispatched during that window. Mirror that lock here so
@@ -343,6 +348,9 @@ private:
     void evalTDM0PS0();
     void evalTDM0PS3();
     uint16_t setPCIPowerStateD3(bool toD3);
+    bool isDeepIdleSupported() const;
+    static IOReturn quiesceForSleepAction(OSObject *owner, void *arg0, void *arg1,
+                                          void *arg2, void *arg3);
     void negotiateUSB4OSC();
     IOBufferMemoryDescriptor *allocDMABuffer(size_t bytes, uint64_t *outPhys, void **outVirt);
     bool initControlRings();
@@ -364,11 +372,11 @@ private:
                     uint32_t timeoutMs, uint32_t maxAttempts = 3);
     bool waitIcmNvmAuth(uint32_t maxWaitMs, uint32_t pollIntervalMs, uint32_t *outFwSts);
     void initLocalHostUuid(uint16_t vid, uint16_t did);
-    bool icmDriverReady();
+    bool icmDriverReady(uint32_t timeoutMsOverride = 0, uint32_t maxAttemptsOverride = 0);
     bool icmResetPhyPort(uint8_t phyPort);
     void icmResetConnectedPhyPorts();
     void enqueueIcmEvent(const uint8_t *hostPkt, uint32_t payloadLen);
-    bool icmInit();
+    bool icmInit(bool isWake = false);
     bool icmApproveDevice(const uint8_t *hostUuid, uint32_t routeHi,
                           uint32_t routeLo, uint8_t connectionId,
                           uint8_t connectionKey = 0);
