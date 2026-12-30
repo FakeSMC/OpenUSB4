@@ -2,6 +2,7 @@
 #include "TBNetwork.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
 
@@ -223,8 +224,11 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fUseZeroSof = true; // Match Windows Usb4HostRouter.sys (SOF=0, EOF=PDF)
     fIsDiscrete = false;
     fIcmMode = false;
+    fIsIcmPlatform = false;
     fIcmOps = kUSB4IcmOpsIcl;
     fNativeUsb4Granted = false;
+    fWakeSupported = false;
+    fWakeSupportedPresent = false;
     fNetEnabled = true;
     fTbipE2eEnabled = true;
     fIcmMsiVector = 0;
@@ -269,6 +273,8 @@ bool OpenUSB4::init(OSDictionary *dict) {
     fDeferredIcmHead = 0;
     fDeferredIcmTail = 0;
     fIcmRescanPending = false;
+    fIcmWakeRecoveryPending = false;
+    fIcmWakeRetriesLeft = 0;
     fIcmEventsBlocked = false;
     fIcmPhyPortResetDone = false;
 
@@ -537,17 +543,42 @@ void OpenUSB4::probeMMIO() {
 }
 
 void OpenUSB4::probeACPI() {
-    // 1. Inspect TDM0 _DSD (read-only)
+    // 1. Inspect TDM0 _DSD (read-only) and parse WAKE_SUPPORTED
     OSObject *acpiProp = fPCIDevice->copyProperty("acpi-device");
     IOACPIPlatformDevice *tdmAcpi = OSDynamicCast(IOACPIPlatformDevice, acpiProp);
     if (tdmAcpi && tdmAcpi->validateObject("_DSD") == kIOReturnSuccess) {
         OSObject *dsdRes = nullptr;
         if (tdmAcpi->evaluateObject("_DSD", &dsdRes) == kIOReturnSuccess && dsdRes) {
             setProperty("Probe_ACPI_TDM0_DSD", dsdRes);
+            if (OSArray *dsdArr = OSDynamicCast(OSArray, dsdRes)) {
+                unsigned int n = dsdArr->getCount();
+                for (unsigned int i = 0; i + 1 < n; i += 2) {
+                    OSArray *props = OSDynamicCast(OSArray, dsdArr->getObject(i + 1));
+                    if (!props) {
+                        continue;
+                    }
+                    unsigned int pn = props->getCount();
+                    for (unsigned int j = 0; j < pn; j++) {
+                        OSArray *kv = OSDynamicCast(OSArray, props->getObject(j));
+                        if (!kv || kv->getCount() < 2) {
+                            continue;
+                        }
+                        OSString *k = OSDynamicCast(OSString, kv->getObject(0));
+                        OSNumber *v = OSDynamicCast(OSNumber, kv->getObject(1));
+                        if (k && v && k->isEqualTo("WAKE_SUPPORTED")) {
+                            fWakeSupportedPresent = true;
+                            fWakeSupported = (v->unsigned32BitValue() != 0);
+                        }
+                    }
+                }
+            }
         }
         OSSafeReleaseNULL(dsdRes);
     }
     OSSafeReleaseNULL(acpiProp);
+    setProperty("Stage5_Wake_Supported",
+                fWakeSupportedPresent ? (fWakeSupported ? "1 (dsd)" : "0 (dsd)")
+                                      : "missing (default_0)");
 
     // 2. Check Platform-Wide _SB._OSC (UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48, Query=1)
     IORegistryEntry *sbEntry = IORegistryEntry::fromPath("IOACPIPlane:/_SB");
@@ -748,14 +779,61 @@ uint16_t OpenUSB4::setPCIPowerStateD3(bool toD3) {
 
     uint16_t targetState = toD3 ? static_cast<uint16_t>(kPCIPMCSPowerStateD3)
                                 : static_cast<uint16_t>(kPCIPMCSPowerStateD0);
-    if ((pmcsr & kPCIPMCSPowerStateMask) != targetState) {
-        // Clear bits [1:0] and set target D-state; do not write 1 to RW1C PME_Status (bit 15)
-        uint16_t newPmcsr = static_cast<uint16_t>((pmcsr & ~(kPCIPMCSPowerStateMask | 0x8000U)) | targetState);
+    bool stateDiff = ((pmcsr & kPCIPMCSPowerStateMask) != targetState);
+    bool pmeDirty  = ((pmcsr & (kPCIPMCSPMEEnable | kPCIPMCSPMEStatus)) != 0);
+    if (stateDiff || pmeDirty) {
+        // Set target D-state, explicitly clear PME_En (bit 8 = 0) so the NHI
+        // cannot assert PCH PME_B0 (shared GPE), and write 1 to RW1C PME_Status
+        // (bit 15 = 1) to clear any stale latched wake event.
+        uint16_t newPmcsr = static_cast<uint16_t>(
+            (pmcsr & ~(kPCIPMCSPowerStateMask | kPCIPMCSPMEEnable)) |
+            kPCIPMCSPMEStatus | targetState);
         fPCIDevice->configWrite16(pmcsrOff, newPmcsr);
-        IOSleep(10); // PCI PM spec D0<->D3hot transition delay
+        if (stateDiff) {
+            IOSleep(10); // PCI PM spec D0<->D3hot transition delay
+        }
         pmcsr = fPCIDevice->configRead16(pmcsrOff);
     }
     return pmcsr;
+}
+
+bool OpenUSB4::isDeepIdleSupported() const {
+    IOPMrootDomain *rd = getPMRootDomain();
+    if (!rd) {
+        return false;
+    }
+    OSObject *prop = rd->copyProperty("IOPMDeepIdleSupported");
+    OSBoolean *flag = OSDynamicCast(OSBoolean, prop);
+    bool supported = (flag && flag->isTrue());
+    OSSafeReleaseNULL(prop);
+    return supported;
+}
+
+IOReturn OpenUSB4::quiesceForSleepAction(OSObject *owner, void * /*arg0*/, void * /*arg1*/,
+                                         void * /*arg2*/, void * /*arg3*/) {
+    OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
+    if (!self) {
+        return kIOReturnBadArgument;
+    }
+    self->fSleeping = true;
+    memoryBarrier();
+    if (self->fPollTimer) {
+        self->fPollTimer->cancelTimeout();
+    }
+    if (self->fHotPlugTimer) {
+        self->fHotPlugTimer->cancelTimeout();
+    }
+    if (self->fXdTimer) {
+        self->fXdTimer->cancelTimeout();
+    }
+    if (self->fNetPollTimer) {
+        self->fNetPollTimer->cancelTimeout();
+    }
+    if (self->fInterruptSource) {
+        self->fInterruptSource->disable();
+    }
+    self->nhiDisableInterruptsHardware();
+    return kIOReturnSuccess;
 }
 
 void OpenUSB4::negotiateUSB4OSC() {
@@ -1210,7 +1288,7 @@ void OpenUSB4::icmRescan() {
         return;
     }
     uint32_t fwSts = readMMIO32(NHI_REG_FW_STS);
-    if (!(fwSts & NHI_REG_FW_STS_ICM_EN) && !fIsDiscrete) {
+    if (!(fwSts & NHI_REG_FW_STS_ICM_EN) && !fIsDiscrete && !fIsIcmPlatform) {
         return; // SW CM platform, no ICM firmware handshake
     }
     // A second ICM_DRIVER_READY makes firmware re-emit XDOMAIN_CONNECTED.
@@ -1222,18 +1300,44 @@ void OpenUSB4::icmRescan() {
     // neither an active data path nor a dispatched XDomain event, i.e. the
     // cold-boot notification was genuinely missed.
     if (fNetRingStarted || fXdUp) {
+        fIcmWakeRecoveryPending = false;
+        fIcmWakeRetriesLeft = 0;
         setProperty("Stage2_ICM_Rescan", "skipped_link_up");
         return;
     }
+    bool wasWakeRecovery = fIcmWakeRecoveryPending;
+    setRx0InterruptMask(false);
     (void)drainRxRing();
-    if (icmDriverReady()) {
+    // On integrated ICM, use a bounded single attempt (1500ms) on the workloop
+    // so rescan / post-wake recovery never stalls the workloop for 19.5s.
+    bool ready = fIsDiscrete ? icmDriverReady() : icmDriverReady(1500U, 1U);
+    if (ready) {
         fIcmMode = true;
-        setProperty("Stage2_ICM_Rescan", "driver_ready_ok");
+        fIsIcmPlatform = true;
+        fIcmWakeRecoveryPending = false;
+        fIcmWakeRetriesLeft = 0;
+        setProperty("Stage2_ICM_Rescan", wasWakeRecovery ? "wake_recovery_ok" : "driver_ready_ok");
         // Process DEVICE_CONNECTED / XDOMAIN_CONNECTED re-emitted by firmware.
+        dispatchDeferredIcmEvent();
         (void)drainRxRing();
+        if (wasWakeRecovery && !fXdUp && fXdRoute != 0 && !fSleeping) {
+            xdomainOnConnect(fXdLocalUuid, fXdRemoteUuid, fXdRoute);
+            fXdBondingPossible = false;
+            fXdState = 0;
+            fXdTargetLinkWidth = 0;
+            setProperty("Stage5_WakeXDomain", "rearmed_async");
+        }
     } else {
-        setProperty("Stage2_ICM_Rescan", "driver_ready_timeout");
+        if (wasWakeRecovery && fIcmWakeRetriesLeft > 0) {
+            --fIcmWakeRetriesLeft;
+            fIcmRescanPending = true;
+            setProperty("Stage2_ICM_Rescan", "wake_recovery_retry");
+        } else {
+            fIcmWakeRecoveryPending = false;
+            setProperty("Stage2_ICM_Rescan", wasWakeRecovery ? "wake_recovery_timeout" : "driver_ready_timeout");
+        }
     }
+    setRx0InterruptMask(true);
 }
 
 // Targeted Stage 2 diagnostics: verify DMA/BusMaster, interrupt unmask/notify,
@@ -1559,14 +1663,14 @@ bool OpenUSB4::waitIcmNvmAuth(uint32_t maxWaitMs, uint32_t pollIntervalMs, uint3
 // Linux icm_ar_driver_ready() (Alpine Ridge) / icm_tr_driver_ready() (Maple Ridge) /
 // icm_icl_driver_ready() (ICL/TGL): all send struct icm_pkg_driver_ready (4 bytes).
 // Maple Ridge uses shorter per-attempt timeout with more retries (matching icm_tr_driver_ready).
-bool OpenUSB4::icmDriverReady() {
+bool OpenUSB4::icmDriverReady(uint32_t timeoutMsOverride, uint32_t maxAttemptsOverride) {
     uint8_t req[4] = { USB4_ICM_DRIVER_READY, 0, 0, 0 };
     uint8_t resp[16] = {0};
     uint32_t respLen = 0;
 
     bool isMapleRidge = (fIsDiscrete && fIcmOps == kUSB4IcmOpsIcl);
-    uint32_t timeoutMs   = isMapleRidge ? 500U : 6500U;
-    uint32_t maxAttempts = isMapleRidge ? 10U  : 3U;
+    uint32_t timeoutMs   = timeoutMsOverride   ? timeoutMsOverride   : (isMapleRidge ? 500U : 6500U);
+    uint32_t maxAttempts = maxAttemptsOverride ? maxAttemptsOverride : (isMapleRidge ? 10U  : 3U);
 
     if (!icmRequest(req, sizeof(req), resp, sizeof(resp), &respLen,
                     USB4_ICM_DRIVER_READY, timeoutMs, maxAttempts)) {
@@ -1716,16 +1820,31 @@ void OpenUSB4::icmResetConnectedPhyPorts() {
 
 // Linux __icm_driver_ready(): after ICM_DRIVER_READY succeeds, poll the root
 // switch config space until the firmware opens it to TB_CFG_PKG_READ.
-bool OpenUSB4::icmInit() {
+bool OpenUSB4::icmInit(bool isWake) {
     if (!fRingsStarted || !fBar0Base) {
         return false;
     }
     // Linux icm_tgl_is_supported() / icm_ar_get_mode() / icm_firmware_start():
     // wait for REG_FW_STS_NVM_AUTH_DONE before expecting ICM_DRIVER_READY to work.
     bool ar = (fIcmOps == kUSB4IcmOpsAlpineRidge);
+    bool integratedWake = (!fIsDiscrete && isWake);
     uint32_t fwSts = 0;
     (void)waitIcmNvmAuth(fIsDiscrete ? 3000U : 100U, fIsDiscrete ? 50U : 1U, &fwSts);
     if (!(fwSts & NHI_REG_FW_STS_ICM_EN)) {
+        if (!fIsDiscrete && (fIsIcmPlatform || isWake)) {
+            // Confirmed integrated ICM platform on wake: never downgrade to SW CM;
+            // defer recovery to fPollTimer -> icmRescan().
+            fIcmMode = true;
+            fIsIcmPlatform = true;
+            fIcmRescanPending = true;
+            if (integratedWake) {
+                fIcmWakeRecoveryPending = true;
+                fIcmWakeRetriesLeft = 5;
+            }
+            setProperty("Stage2_ICM_DriverReady", "icm_en_clear_defer");
+            LOG("ICM: wake FW_STS=0x%08x has ICM_EN clear; keeping ICM mode and deferring recovery", fwSts);
+            return false;
+        }
         if (!fIsDiscrete || ar) {
             setProperty("Stage2_ICM_Mode", "sw_cm");
             return false;
@@ -1735,7 +1854,12 @@ bool OpenUSB4::icmInit() {
         setProperty("Stage2_ICM_EN_Clear", "attempting_handshake");
         LOG("ICM: discrete controller FW_STS=0x%08x has ICM_EN clear; attempting DRIVER_READY", fwSts);
     }
-    fIcmMode = false;
+    // Never clobber fIcmMode once the platform is confirmed as ICM (especially
+    // across S3/S0ix wake, where a transient DRIVER_READY timeout must NOT drop
+    // Tiger Lake into the SW CM state machine / usb4PortReset DPR path).
+    if (!fIsIcmPlatform && !isWake) {
+        fIcmMode = false;
+    }
     setProperty("Stage2_ICM_Mode", ar ? "firmware_icm_alpine_ridge" : "firmware_icm");
     // Linux tb_domain_add() holds tb->lock from tb_ctl_start() through
     // icm_start() (root switch + ports enumerated); ICM event work is queued
@@ -1775,19 +1899,35 @@ bool OpenUSB4::icmInit() {
         fIcmPhyPortResetDone = true;
         setProperty("Stage2_ICM_PhyPortReset", "deferred_ar");
     }
-    if (!icmDriverReady()) {
-        // Even if this attempt failed, let the one-shot rescan retry once the
-        // firmware finishes coming up.
+    // On integrated ICM wake (inside IOPM setPowerState(1)), use a single short
+    // 500ms attempt instead of blocking the PM callout thread for 3 x 6500ms
+    // (19.5s); if firmware needs longer to settle, fPollTimer retries async.
+    bool readyOk = integratedWake ? icmDriverReady(500U, 1U) : icmDriverReady();
+    if (!readyOk) {
+        // Even if this attempt failed, keep ICM mode if confirmed and let the
+        // async rescan/recovery timer retry once firmware finishes coming up.
+        if (fIsIcmPlatform || isWake) {
+            fIcmMode = true;
+        }
         fIcmRescanPending = true;
+        if (integratedWake) {
+            fIcmWakeRecoveryPending = true;
+            fIcmWakeRetriesLeft = 5;
+        }
         return false;
     }
     fIcmMode = true;
+    fIsIcmPlatform = true;
+    fIcmWakeRecoveryPending = false;
+    fIcmWakeRetriesLeft = 0;
     // Dispatch of queued ICM events is deferred until enumerateHostRouterICM()
     // has completed (the Linux tb->lock release point).
 
     fUseZeroSof = false; // Linux tb_ctl_tx() uses SOF = PDF
     uint32_t tmp = 0;
-    for (int i = 0; i < 50; i++) {
+    int maxRootPolls = integratedWake ? 5 : 50;
+    uint32_t pollSleepMs = integratedWake ? 20U : 50U;
+    for (int i = 0; i < maxRootPolls; i++) {
         if (cfgRead(0, kUSB4SpaceSwitch, 0, 0, 1, &tmp, 100)) {
             setProperty("Stage2_ICM_RootSwitch", "readable");
             LOG("ICM: root switch config space accessible (sw0=0x%08x)", tmp);
@@ -1819,10 +1959,14 @@ bool OpenUSB4::icmInit() {
             fIcmRescanPending = true;
             return true;
         }
-        IOSleep(50);
+        IOSleep(pollSleepMs);
     }
     setProperty("Stage2_ICM_RootSwitch", "timeout");
     fIcmRescanPending = true;
+    if (integratedWake) {
+        fIcmWakeRecoveryPending = true;
+        fIcmWakeRetriesLeft = 5;
+    }
     return false;
 }
 
@@ -1830,7 +1974,7 @@ bool OpenUSB4::icmInit() {
 // ring, in FIFO order. Advance the tail before dispatch because icmHandleEvent()
 // may issue its own icmRequest() and enqueue further events.
 void OpenUSB4::dispatchDeferredIcmEvent() {
-    if (fIcmEventsBlocked) {
+    if (fIcmEventsBlocked || fSleeping) {
         return;
     }
     bool dispatched = false;
@@ -1853,10 +1997,10 @@ void OpenUSB4::dispatchDeferredIcmEvent() {
     }
     if (dispatched) {
         fLinkDiagDirty = true;
-        if (fHotPlugTimer) {
+        if (fHotPlugTimer && !fSleeping) {
             fHotPlugTimer->setTimeoutMS(80);
         }
-    } else if (fLinkDiagDirty && fHotPlugTimer) {
+    } else if (fLinkDiagDirty && fHotPlugTimer && !fSleeping) {
         fHotPlugTimer->setTimeoutMS(300);
     }
 }
@@ -2093,7 +2237,7 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 publishIcmDownstreamTbNode(slot);
                 if (!ar) {
                     slot->icmDsProbePending = true;
-                    if (fHotPlugTimer) {
+                    if (fHotPlugTimer && !fSleeping) {
                         fHotPlugTimer->setTimeoutMS(120);
                     }
                 }
@@ -2353,7 +2497,7 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
             sendNotifyAck(route);
         }
         fLinkDiagDirty = true;
-        if (!fIcmEventsBlocked) {
+        if (!fIcmEventsBlocked && !fSleeping) {
             if (fHotPlugTimer) {
                 fHotPlugTimer->setTimeoutMS(80);
             }
@@ -2411,7 +2555,7 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
         } else {
             icmHandleEvent(hostWords, n);
             fLinkDiagDirty = true;
-            if (fHotPlugTimer) {
+            if (fHotPlugTimer && !fSleeping) {
                 fHotPlugTimer->setTimeoutMS(80);
             }
         }
@@ -4381,7 +4525,7 @@ void OpenUSB4::icmReportDownstream(const char *why) {
     }
     if (retry) {
         fLinkDiagDirty = true;
-        if (fHotPlugTimer && !fIcmEventsBlocked) {
+        if (fHotPlugTimer && !fIcmEventsBlocked && !fSleeping) {
             fHotPlugTimer->setTimeoutMS(300);
         }
     }
@@ -5377,6 +5521,10 @@ void OpenUSB4::setRx0InterruptMask(bool enable) {
         return;
     }
 
+    if (fSleeping) {
+        return;
+    }
+
     // Drain any async event that arrived while masked, clear sync notify bits, then re-enable RX0 IRQ
     (void)drainRxRing();
     uint32_t notifyRegs = (31U + 3U * fHopCount) / 32U;
@@ -5399,10 +5547,10 @@ void OpenUSB4::setRx0InterruptMask(bool enable) {
 }
 
 void OpenUSB4::scheduleWatchdog() {
-    if (!fPollTimer || fBootSettling) {
+    if (!fPollTimer || fBootSettling || fSleeping || !fRingsStarted) {
         return;
     }
-    if (fIsDiscrete && fIcmOps != kUSB4IcmOpsAlpineRidge && fIcmMode) {
+    if (fIsDiscrete && fIcmOps != kUSB4IcmOpsAlpineRidge && (fIcmMode || fIsIcmPlatform)) {
         setProperty("Stage5_PowerMode", "discrete_icm_poll");
         fPollTimer->setTimeoutMS(5000); // 5s discrete ICM read-only topology sync (Maple Ridge)
         return;
@@ -5500,7 +5648,7 @@ uint32_t OpenUSB4::drainRxRing() {
 
 void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src*/, int /*count*/) {
     OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
-    if (!self || !self->fBar0Base) {
+    if (!self || !self->fBar0Base || self->fSleeping) {
         return;
     }
 
@@ -5564,9 +5712,9 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
                 uint32_t old = self->readMMIO32(regOff);
                 self->writeMMIO32(regOff, old & ~bm);
             }
-            if (self->fNetPollTimer) {
+            if (self->fNetPollTimer && !self->fSleeping) {
                 self->fNetPollTimer->setTimeoutMS(0);
-            } else {
+            } else if (!self->fSleeping) {
                 (void)self->tbipPoll(rxOverflow ? 256 : 64);
             }
         }
@@ -5582,12 +5730,12 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
 
 void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
-    if (!self || !self->fRingsStarted || self->fIcmEventsBlocked) {
+    if (!self || !self->fRingsStarted || self->fIcmEventsBlocked || self->fSleeping) {
         return;
     }
     bool diagWasDirty = self->fLinkDiagDirty;
     self->fLinkDiagDirty = false;
-    if (self->fIcmMode) {
+    if (self->fIcmMode || self->fIsIcmPlatform) {
         // Firmware ICM owns link/tunnel bring-up; skip the SW CM probe/tunnel state machine,
         // and only run read-only downstream reporting/enrichment for System Information.
         self->fPendingProbeMask = 0;
@@ -5622,7 +5770,7 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                     break;
                 }
             }
-            if (needEnrichRetry && sender) {
+            if (needEnrichRetry && sender && !self->fSleeping && !self->fIcmEventsBlocked) {
                 sender->setTimeoutMS(350);
             }
         }
@@ -5688,7 +5836,7 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 
     self->setRx0InterruptMask(true);
 
-    if (needTrainingRetry && sender) {
+    if (needTrainingRetry && sender && !self->fSleeping) {
         sender->setTimeoutMS(300);
     }
     self->scheduleWatchdog();
@@ -5696,7 +5844,7 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 
 void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
-    if (!self || !self->fRingsStarted) {
+    if (!self || !self->fRingsStarted || self->fSleeping) {
         return;
     }
 
@@ -5709,15 +5857,22 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     // One-shot ICM rescan (Linux icm_complete()/icm_rescan_work()): re-send
     // ICM_DRIVER_READY so firmware re-emits the current XDomain/device events.
     // Runs before the fIcmMode branch so it can also recover a failed initial
-    // handshake.
+    // handshake or deferred post-wake ICM recovery.
     if (self->fIcmRescanPending) {
         self->fIcmRescanPending = false;
         self->icmRescan();
+        if (self->fSleeping) {
+            return;
+        }
+        if (self->fIcmRescanPending && self->fIcmWakeRecoveryPending && sender) {
+            sender->setTimeoutMS(1000);
+            return;
+        }
     }
 
     // Firmware ICM mode: only drain async ICM events (device/XDomain) and never
     // run the SW CM host-router/lane/DPR state machine.
-    if (self->fIcmMode) {
+    if (self->fIcmMode || self->fIsIcmPlatform) {
         // AR subtree enumerates TBL2/TBL3/TBTU slightly after NHI0 starts, so
         // re-sweep the Alpine Ridge subtree for a bounded number of ticks to
         // strip IOPCIEjectable set by IOPCIFamily from PCIe Slot Capabilities.
@@ -5813,7 +5968,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         }
 
         self->fBootSettleTicks++;
-        if (needFastFollowup && self->fBootSettleTicks < 3 && sender) {
+        if (needFastFollowup && self->fBootSettleTicks < 3 && sender && !self->fSleeping) {
             sender->setTimeoutMS(600);
             return;
         }
@@ -5948,6 +6103,7 @@ bool OpenUSB4::start(IOService *provider) {
     bool hrOk = false;
     if (initControlRings()) {
         if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
+            fIsIcmPlatform = true;
             // Discrete Alpine Ridge C ICM path (Linux icm_ar_get_mode +
             // icm_ar_driver_ready): icmInit() waits for NVM_AUTH_DONE, checks
             // OUTMAIL_CMD OPMODE, sends NHI_MAILBOX_ALLOW_ALL_DEVS, handshakes
@@ -5960,6 +6116,7 @@ bool OpenUSB4::start(IOService *provider) {
                 LOG("start: AR ICM init failed (not falling back to SW CM)");
             }
         } else if (fIsDiscrete) {
+            fIsIcmPlatform = true;
             // Discrete Maple Ridge ICM path (Linux icm_tgl_is_supported + icm_ar_get_mode +
             // icm_tr_driver_ready): wait for NVM_AUTH_DONE, read OUTMAIL_CMD OPMODE, allow all
             // devices in FW CM mode, then run read-only ICM enumeration. Never fall back to SW CM.
@@ -5992,6 +6149,7 @@ bool OpenUSB4::start(IOService *provider) {
             // Pure SW CM path (Lunar Lake / Arrow Lake / Alder Lake with native USB4 _OSC grant).
             // Never probe ICM first here: Lunar Lake sets REG_FW_STS bit 0 (0x800001a1) even in SW CM!
             fIcmMode = false;
+            fIsIcmPlatform = false;
             setProperty("Stage2_ICM_Mode", "sw_cm");
             fUseZeroSof = true;
             hrOk = enumerateHostRouter();
@@ -6003,6 +6161,7 @@ bool OpenUSB4::start(IOService *provider) {
             if (!hrOk && icmDriverReady()) {
                 LOG("start: fallback ICM handshake ok, enumerating host router (ICM read-only)");
                 fIcmMode = true;
+                fIsIcmPlatform = true;
                 fUseZeroSof = false;
                 hrOk = enumerateHostRouterICM();
             }
@@ -6017,6 +6176,7 @@ bool OpenUSB4::start(IOService *provider) {
                             mbOk ? "ok" : ((inmail & NHI_REG_INMAIL_ERROR) ? "fw_err" : "timeout"));
             }
             if (icmInit()) {
+                fIsIcmPlatform = true;
                 LOG("start: ICM firmware ready, enumerating host router (ICM read-only)");
                 hrOk = enumerateHostRouterICM();
             } else {
@@ -6044,18 +6204,32 @@ bool OpenUSB4::start(IOService *provider) {
     if (PE_parse_boot_argn("-openusb4_noe2e", &noE2eArg, sizeof(noE2eArg))) {
         fTbipE2eEnabled = false;
     }
-    IOReturn pciPmRet = fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
-    setProperty("Stage5_PCI_PM_D3", (pciPmRet == kIOReturnSuccess) ? "enabled" : "err");
+    if (!fIsDiscrete && (fIcmMode || fIsIcmPlatform)) {
+        // Integrated ICM (e.g. Tiger Lake TDM0/TDM1 sharing PCH PME_B0 GPE 109):
+        // Reset sleepControlBits via D0 first so IOPCIFamily drops any inherited
+        // kPCIPMCSPMEEnable, then enable D3hot with PME disabled in S3.
+        (void)fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+        IOReturn pciPmRet = fPCIDevice->enablePCIPowerManagement(
+            kPCIPMCSPowerStateD3 | kPCIPMCSPMEDisableInS3);
+        if (pciPmRet == kIOReturnSuccess) {
+            setProperty("Stage5_PCI_PM_D3", "enabled_no_pme");
+        } else {
+            pciPmRet = fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+            setProperty("Stage5_PCI_PM_D3",
+                        (pciPmRet == kIOReturnSuccess) ? "enabled_no_pme_fallback" : "err");
+        }
+    } else {
+        IOReturn pciPmRet = fPCIDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+        setProperty("Stage5_PCI_PM_D3", (pciPmRet == kIOReturnSuccess) ? "enabled" : "err");
+    }
     PMinit();
     provider->joinPMtree(this);
-    if (fNetEnabled) {
-        // Keep NHI in D0 while running when TBNetController child joins the power tree
-        changePowerStateTo(0);
-    }
     registerPowerDriver(this, gPowerStates, 2);
-    if (fNetEnabled) {
-        changePowerStateToPriv(1);
-    }
+    // Raise DevicePowerState to 1 BEFORE dropping legacy DriverPowerState to 0
+    // so max(DriverPowerState, DevicePowerState) never dips to 0 and triggers a
+    // spurious sleep->wake bounce during boot.
+    changePowerStateToPriv(1);
+    changePowerStateTo(0);
 
     registerService();
     if (fNetEnabled) {
@@ -6089,17 +6263,30 @@ bool OpenUSB4::start(IOService *provider) {
 IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*whatDevice*/) {
     if (powerStateOrdinal == 0) {
         if (!fSleeping) {
-            fSleeping = true;
             LOG("setPowerState: entering sleep");
-            if (fPollTimer) {
-                fPollTimer->cancelTimeout();
+            // Synchronize with fWorkLoop before tearing down rings or entering
+            // D3hot so no in-flight timer/MSI callback can race on BAR0 MMIO.
+            if (fWorkLoop) {
+                (void)fWorkLoop->runAction(&OpenUSB4::quiesceForSleepAction, this);
+            } else {
+                (void)quiesceForSleepAction(this, nullptr, nullptr, nullptr, nullptr);
             }
-            if (fHotPlugTimer) {
-                fHotPlugTimer->cancelTimeout();
+            fIcmRescanPending = false;
+            fIcmWakeRecoveryPending = false;
+            fIcmWakeRetriesLeft = 0;
+
+            const bool isIcm = (fIcmMode || fIsIcmPlatform);
+            // Snapshot connection status BEFORE tearing down ports and XDomain!
+            bool hadConnectedDevice = fXdUp || fNetRingStarted;
+            for (uint8_t i = 0; i < fPortCount; i++) {
+                if (fPorts[i].tunnelActive || fPorts[i].xdomainActive ||
+                    fPorts[i].icmDsConnected || fPorts[i].dsSwitchNode != nullptr) {
+                    hadConnectedDevice = true;
+                    break;
+                }
             }
-            if (fInterruptSource) {
-                fInterruptSource->disable();
-            }
+            setProperty("Stage5_Sleep_HadDevice", hadConnectedDevice ? "yes" : "no");
+
             for (uint8_t i = 0; i < fPortCount; i++) {
                 if (fPorts[i].tunnelActive) {
                     tearDownDownstreamPCIe(&fPorts[i]);
@@ -6107,7 +6294,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 } else if (fPorts[i].ltrDirty) {
                     (void)resetEmptyTRPLtr(&fPorts[i], "sleep", true);
                 }
-                if (fIcmMode && (fPorts[i].icmDsConnected || fPorts[i].dsSwitchNode)) {
+                if (isIcm && (fPorts[i].icmDsConnected || fPorts[i].dsSwitchNode)) {
                     fPorts[i].icmDsConnected = false;
                     fPorts[i].icmDsProbePending = false;
                     fPorts[i].icmDsCfgVerified = false;
@@ -6143,7 +6330,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 tbSetPowerStateProperty(fTbRootSwitch, 0);
             }
             bool isAr = (fIcmOps == kUSB4IcmOpsAlpineRidge);
-            if (fIsDiscrete && !isAr && fIcmMode && fBar0Base) {
+            if (fIsDiscrete && !isAr && isIcm && fBar0Base) {
                 // Linux icm_tr_ops.suspend -> icm_suspend() (Maple Ridge): notify
                 // firmware via NHI_MAILBOX_DRV_UNLOADS before stopping rings.
                 bool drvUnloadOk = nhiMailboxCmd(NHI_MAILBOX_DRV_UNLOADS, 0);
@@ -6173,20 +6360,31 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 // manual D3hot (let IOPCIFamily manage PCI power state cleanly).
                 LOG("setPowerState: discrete sleep ready");
             } else {
-                if (fIcmMode) {
-                    // Linux pci.c:icl_nhi_suspend_noirq(): on firmware-managed ICM,
-                    // send ICL_LC_GO2SX through VS_CAP_19/18 so firmware preserves state.
-                    bool lcOk = iclNhiLcMailboxCmd(ICL_LC_GO2SX);
-                    setProperty("Stage5_LC_Mailbox", lcOk ? "go2sx_ok" : "go2sx_timeout");
-                    if (!lcOk) {
-                        bool anyTunnel = fXdUp;
-                        for (uint8_t i = 0; i < fPortCount; i++) {
-                            if (fPorts[i].tunnelActive) {
-                                anyTunnel = true;
-                                break;
-                            }
+                if (isIcm) {
+                    bool deepIdle = isDeepIdleSupported();
+                    setProperty("Stage5_Sleep_DeepIdle", deepIdle ? "yes" : "no");
+                    if (!hadConnectedDevice || deepIdle) {
+                        // Linux icl_nhi_suspend(): when no external TB/USB4 device
+                        // is attached (both S0ix and idle S3) or under S0ix (where
+                        // rails are not S3-cut so GO2SX would wedge LC on resume),
+                        // send ICL_LC_PREPARE_FOR_RESET (0x21) and ALWAYS release
+                        // VS_CAP_22 FORCE_POWER regardless of mailbox timeout.
+                        bool lcOk = iclNhiLcMailboxCmd(ICL_LC_PREPARE_FOR_RESET);
+                        setProperty("Stage5_LC_Mailbox",
+                                    lcOk ? "prepare_reset_ok" : "prepare_reset_timeout");
+                        if (fPCIDevice) {
+                            assertForcePower(false);
+                            IOSleep(10);
                         }
-                        if (!anyTunnel && fForcePowerAsserted && fPCIDevice) {
+                    } else {
+                        // Connected S3 (e.g. TBIP bridge0 cable / TB dock): always
+                        // send ICL_LC_GO2SX_NO_WAKE (0x03) — never wake-capable
+                        // ICL_LC_GO2SX (0x02), respecting WAKE_SUPPORTED=0 and
+                        // preventing PCH PME_B0 (GPE 109) DarkWake loops.
+                        bool lcOk = iclNhiLcMailboxCmd(ICL_LC_GO2SX_NO_WAKE);
+                        setProperty("Stage5_LC_Mailbox",
+                                    lcOk ? "go2sx_nowake_ok" : "go2sx_nowake_timeout");
+                        if (!lcOk && fPCIDevice) {
                             assertForcePower(false);
                             IOSleep(10);
                         }
@@ -6199,7 +6397,11 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                         IOSleep(10);
                     }
                 }
-                // Enter PCI D3hot (PMCSR[1:0] = 0b11) and notify IOM via TDM0._PS3 so Lunar Lake PMC reaches S0ix!
+                if (fPCIDevice) {
+                    publishHexProp("Stage5_Sleep_VS_CAP_22",
+                                   fPCIDevice->configRead32(NHI_CFG_VS_CAP_22), 32);
+                }
+                // Enter PCI D3hot (PMCSR[1:0] = 0b11, PME_En = 0, PME_Status cleared) and notify IOM via TDM0._PS3!
                 uint16_t sleepPmcsr = setPCIPowerStateD3(true);
                 publishHexProp("Stage5_Sleep_PMCSR", sleepPmcsr, 16);
                 evalTDM0PS3();
@@ -6211,10 +6413,14 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
 
     // Wake to powerStateOrdinal == 1
     if (fSleeping) {
-        fSleeping = false;
         fWakeCount++;
         LOG("setPowerState: waking up (#%u)", fWakeCount);
         setProperty("Stage5_WakeCount", (uint64_t)fWakeCount, 32);
+
+        if (fPCIDevice && fPmCapOffset != 0) {
+            uint16_t prePmcsr = fPCIDevice->configRead16(static_cast<UInt8>(fPmCapOffset + 4));
+            publishHexProp("Stage5_Wake_PMCSR_Pre", prePmcsr, 16);
+        }
 
         // Restore PCI D0 (PMCSR[1:0] = 0b00) before enabling Memory/BusMaster & running _PS0
         uint16_t wakePmcsr = setPCIPowerStateD3(false);
@@ -6222,6 +6428,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             fPCIDevice->setMemoryEnable(true);
             fPCIDevice->setBusMasterEnable(true);
         }
+        const bool isIcm = (fIsDiscrete || fIcmMode || fIsIcmPlatform);
         if (fIcmOps == kUSB4IcmOpsAlpineRidge) {
             if (wakePmcsr == 0xffffU || (wakePmcsr & kPCIPMCSPowerStateMask) != kPCIPMCSPowerStateD0) {
                 // Re-ensure D0 + Memory/BusMaster if AR was briefly gated after S3 wake
@@ -6246,6 +6453,7 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             if (!fPCIDevice || fPCIDevice->configRead16(kIOPCIConfigVendorID) == 0xffffU) {
                 LOG("setPowerState: discrete NHI not present on wake");
                 setProperty("Stage5_DiscreteWake", "pci_not_present");
+                fSleeping = false;
                 return kIOPMAckImplied;
             }
             uint32_t fwSts = 0;
@@ -6270,13 +6478,23 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             }
             publishHexProp("Stage5_Wake_PMCSR", wakePmcsr, 16);
 
-            if (!fIcmMode && (fPlatOscSupport & (1U << 18))) {
+            if (!isIcm && (fPlatOscSupport & (1U << 18))) {
                 negotiateUSB4OSC();
             }
             IOSleep(100);
             // Linux icl_nhi_resume(): ForcePower + LTR
             assertForcePower(true);
             configureLTR();
+            if (isIcm) {
+                uint32_t opMode = (readMMIO32(NHI_REG_OUTMAIL_CMD) >> 8) & 0xfU;
+                setProperty("Stage2_OPMODE", (uint64_t)opMode, 32);
+                if (opMode == NHI_FW_CM_MODE) {
+                    bool mbOk = nhiMailboxCmd(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+                    uint32_t inmail = readMMIO32(NHI_REG_INMAIL_CMD);
+                    setProperty("Stage2_Mailbox_AllowAll",
+                                mbOk ? "ok" : ((inmail & NHI_REG_INMAIL_ERROR) ? "fw_err" : "timeout"));
+                }
+            }
         }
 
         // Ensure IOKit interrupt source stays disabled while reprogramming rings
@@ -6286,10 +6504,11 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
         }
         reprogramControlRings();
         bool hrOk = false;
-        if (fIsDiscrete || fIcmMode) {
+        if (isIcm) {
             // Linux icm_complete(): re-send ICM_DRIVER_READY so firmware
             // re-enumerates switches and re-emits DEVICE/XDOMAIN_CONNECTED events.
-            hrOk = icmInit();
+            // Integrated ICM uses a short single attempt on wake so IOPM never stalls.
+            hrOk = icmInit(true);
         } else {
             fUseZeroSof = true;
             hrOk = enumerateHostRouter();
@@ -6299,17 +6518,20 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             }
         }
         // icmInit() blocked event dispatch while we were re-enumerating the
-        // host router; release that gate (Linux icm_complete() unlock point).
+        // host router; release both gates now that rings are live.
         fIcmEventsBlocked = false;
+        memoryBarrier();
+        fSleeping = false;
+
         if (hrOk) {
-            if (fIcmMode) {
+            if (isIcm) {
                 dispatchDeferredIcmEvent();
             }
             (void)drainRxRing();
             // Linux tbnet_resume() + tb_xdomain_resume(): restart the XDomain
             // handshake and TBIP login with the pre-sleep identity in case the
             // firmware did not re-emit XDOMAIN_CONNECTED.
-            if (fIcmMode && !fXdUp && fXdRoute != 0) {
+            if (isIcm && !fXdUp && fXdRoute != 0) {
                 xdomainOnConnect(fXdLocalUuid, fXdRemoteUuid, fXdRoute);
                 fXdBondingPossible = false; // ICM firmware owns path bonding
                 fXdState = 0;
@@ -6324,11 +6546,13 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
             }
             if (fPollTimer) {
                 fPendingProbeMask = 0;
-                fBootSettling = !fIcmMode;
+                fBootSettling = !isIcm;
                 fBootSettleTicks = 0;
-                fIcmRescanPending = fIcmMode;
-                setProperty("Stage5_PowerMode", fIcmRescanPending ? "icm_rescan" : "boot_settle");
-                fPollTimer->setTimeoutMS(fIcmRescanPending ? 500 : 1500);
+                fIcmRescanPending = isIcm;
+                setProperty("Stage5_PowerMode",
+                            isIcm ? (fIcmWakeRecoveryPending ? "icm_wake_recovery" : "icm_rescan")
+                                  : "boot_settle");
+                fPollTimer->setTimeoutMS(isIcm ? 500 : 1500);
             }
         }
     }
@@ -6376,7 +6600,7 @@ void OpenUSB4::stop(IOService *provider) {
     }
 
     teardownInterrupts();
-    if (fIsDiscrete && !arStop && fIcmMode && fBar0Base) {
+    if (fIsDiscrete && !arStop && (fIcmMode || fIsIcmPlatform) && fBar0Base) {
         // Linux icm_stop(): inform discrete Maple Ridge ICM firmware that the driver
         // is unloading before stopping control rings. Skipped on Alpine Ridge where
         // hot-unplug stop() may run after the NHI is already gone from PCI.
