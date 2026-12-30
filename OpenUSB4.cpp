@@ -1830,6 +1830,9 @@ bool OpenUSB4::icmInit() {
 // ring, in FIFO order. Advance the tail before dispatch because icmHandleEvent()
 // may issue its own icmRequest() and enqueue further events.
 void OpenUSB4::dispatchDeferredIcmEvent() {
+    if (fIcmEventsBlocked) {
+        return;
+    }
     bool dispatched = false;
     while (fDeferredIcmTail != fDeferredIcmHead) {
         uint8_t idx = fDeferredIcmTail;
@@ -1853,6 +1856,8 @@ void OpenUSB4::dispatchDeferredIcmEvent() {
         if (fHotPlugTimer) {
             fHotPlugTimer->setTimeoutMS(80);
         }
+    } else if (fLinkDiagDirty && fHotPlugTimer) {
+        fHotPlugTimer->setTimeoutMS(300);
     }
 }
 
@@ -2047,10 +2052,12 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 bool isNewDev = (!slot->icmDsConnected || slot->icmDsRoute != route);
                 if (isNewDev) {
                     slot->icmDsHasEventIds = false;
+                    slot->icmDsCfgVerified = false;
+                    slot->icmDsEnrichRetries = 0;
                     slot->icmDsVid = 0;
                     slot->icmDsDid = 0;
                     slot->icmDsRev = 0;
-                    slot->icmDsVer = (!ar && fHostVer >= 0x10U) ? 0x20U : 0x03U;
+                    slot->icmDsVer = (!ar && usb4VersionIsUsb4(fHostVer)) ? 0x20U : 0x03U;
                     slot->icmDsUpPort = 1;
                     slot->icmDsUid = 0;
                     slot->icmDsVendorName[0] = '\0';
@@ -2091,6 +2098,72 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                     }
                 }
             }
+        } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
+            // Depth 2 daisy-chain device (e.g. TB3 device behind a TB3/USB4 dock):
+            // cache firmware ep_name/VSS/ep_uuid metadata so TB3 routers (which have no
+            // USB4 DROM and expose raw Intel silicon IDs in ROUTER_CS_0) report their
+            // real vendor/model name, VID/DID, and UID in System Information.
+            USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+            if (slot) {
+                bool isNewDs2 = (slot->icmDs2Route != route);
+                if (isNewDs2) {
+                    slot->icmDs2HasEventIds = false;
+                    slot->icmDs2Vid = 0;
+                    slot->icmDs2Did = 0;
+                    slot->icmDs2Uid = 0;
+                    slot->icmDs2VendorName[0] = '\0';
+                    slot->icmDs2ModelName[0] = '\0';
+                }
+                slot->icmDs2Route = route;
+                if (epInfo.hasVss) {
+                    slot->icmDs2HasEventIds = true;
+                    slot->icmDs2Vid = epInfo.vssVendor;
+                    slot->icmDs2Did = epInfo.vssModel;
+                }
+                if (epInfo.vendorName[0] != '\0') {
+                    snprintf(slot->icmDs2VendorName, sizeof(slot->icmDs2VendorName), "%s", epInfo.vendorName);
+                }
+                if (epInfo.modelName[0] != '\0') {
+                    snprintf(slot->icmDs2ModelName, sizeof(slot->icmDs2ModelName), "%s", epInfo.modelName);
+                }
+                if (slot->icmDs2Uid == 0) {
+                    uint64_t evUid = (static_cast<uint64_t>(w[2]) << 32) | w[1];
+                    if (evUid != 0 && evUid != 0xffffffffffffffffULL) {
+                        slot->icmDs2Uid = evUid;
+                    }
+                }
+                // If icmReportSecondHop() already published this Depth 2 switch before
+                // DEVICE_CONNECTED arrived (e.g. cold boot ICM_Init), update it in place.
+                if (slot->ds2SwitchNode && slot->ds2Route == route) {
+                    bool isTb3Node = (OSDynamicCast(IOThunderboltSwitchType4, slot->ds2SwitchNode) != nullptr);
+                    if (slot->icmDs2VendorName[0] != '\0') {
+                        slot->ds2SwitchNode->setProperty("Device Vendor Name", slot->icmDs2VendorName);
+                    }
+                    if (slot->icmDs2ModelName[0] != '\0') {
+                        slot->ds2SwitchNode->setProperty("Device Model Name", slot->icmDs2ModelName);
+                    }
+                    if (isTb3Node) {
+                        if (slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) {
+                            slot->ds2SwitchNode->setProperty("Vendor ID", static_cast<unsigned long long>(slot->icmDs2Vid), 32);
+                            slot->ds2SwitchNode->setProperty("Device Vendor ID", static_cast<unsigned long long>(slot->icmDs2Vid), 32);
+                            slot->ds2SwitchNode->setProperty("Device ID", static_cast<unsigned long long>(slot->icmDs2Did), 32);
+                            slot->ds2SwitchNode->setProperty("Device Model ID", static_cast<unsigned long long>(slot->icmDs2Did), 32);
+                        }
+                        if (slot->icmDs2Uid != 0) {
+                            slot->ds2SwitchNode->setProperty("UID", static_cast<unsigned long long>(slot->icmDs2Uid), 64);
+                        }
+                    }
+                    char ds2Key[40], ds2Val[224];
+                    snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+                    snprintf(ds2Val, sizeof(ds2Val),
+                             "updated (ICM_Event) route=0x%llx VID=0x%04x DID=0x%04x v=\"%s\" m=\"%s\"",
+                             (unsigned long long)route,
+                             slot->icmDs2Vid, slot->icmDs2Did,
+                             slot->icmDs2VendorName, slot->icmDs2ModelName);
+                    setProperty(ds2Key, ds2Val);
+                    bumpTbGeneration();
+                }
+            }
         }
         // ICM firmware owns link/tunnel setup; SW CM probe path is not used here.
     } else if (code == USB4_ICM_EVENT_DEVICE_DISCONNECTED && wordCount >= (ar ? 2U : 3U)) {
@@ -2123,13 +2196,37 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDsConnected = false;
                 slot->icmDsProbePending = false;
                 slot->icmDsHasEventIds = false;
+                slot->icmDsCfgVerified = false;
+                slot->icmDsEnrichRetries = 0;
                 slot->icmDsRoute = 0;
                 slot->icmDsUid = 0;
                 slot->icmDsVid = 0;
                 slot->icmDsDid = 0;
                 slot->icmDsVendorName[0] = '\0';
                 slot->icmDsModelName[0] = '\0';
+                slot->icmDs2HasEventIds = false;
+                slot->icmDs2Route = 0;
+                slot->icmDs2Uid = 0;
+                slot->icmDs2Vid = 0;
+                slot->icmDs2Did = 0;
+                slot->icmDs2VendorName[0] = '\0';
+                slot->icmDs2ModelName[0] = '\0';
                 removeDownstreamTbNode(slot);
+            }
+        } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
+            USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
+            if (slot && (slot->icmDs2Route == route || slot->ds2Route == route)) {
+                slot->icmDs2HasEventIds = false;
+                slot->icmDs2Route = 0;
+                slot->icmDs2Uid = 0;
+                slot->icmDs2Vid = 0;
+                slot->icmDs2Did = 0;
+                slot->icmDs2VendorName[0] = '\0';
+                slot->icmDs2ModelName[0] = '\0';
+                removeDownstream2TbNode(slot);
+                char ds2Key[40];
+                snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
+                setProperty(ds2Key, "removed (ICM_Event)");
             }
         }
     } else if (code == USB4_ICM_EVENT_RTD3_VETO && wordCount >= 2) {
@@ -2256,27 +2353,29 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
             sendNotifyAck(route);
         }
         fLinkDiagDirty = true;
-        if (fHotPlugTimer) {
-            fHotPlugTimer->setTimeoutMS(80);
-        }
-        if (route == 0 && port > 0) {
-            for (uint8_t i = 0; i < fPortCount; i++) {
-                USB4PortSlot *slot = &fPorts[i];
-                if (slot->lane0Port != port && slot->lane1Port != port) {
-                    continue;
-                }
-                if (fHotPlugTimer) {
-                    if (!unplug && !slot->tunnelActive && !slot->xdomainActive) {
-                        fPendingProbeMask |= (1U << i);
-                        slot->hotPlugRetries = 0;
-                        fHotPlugTimer->setTimeoutMS(250);
-                    } else if (unplug && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
-                        // Match either lane0 or lane1 unplug event to cleanly tear down PCIe or XDomain
-                        fPendingProbeMask |= (1U << i);
-                        fHotPlugTimer->setTimeoutMS(100);
+        if (!fIcmEventsBlocked) {
+            if (fHotPlugTimer) {
+                fHotPlugTimer->setTimeoutMS(80);
+            }
+            if (route == 0 && port > 0) {
+                for (uint8_t i = 0; i < fPortCount; i++) {
+                    USB4PortSlot *slot = &fPorts[i];
+                    if (slot->lane0Port != port && slot->lane1Port != port) {
+                        continue;
                     }
+                    if (fHotPlugTimer) {
+                        if (!unplug && !slot->tunnelActive && !slot->xdomainActive) {
+                            fPendingProbeMask |= (1U << i);
+                            slot->hotPlugRetries = 0;
+                            fHotPlugTimer->setTimeoutMS(250);
+                        } else if (unplug && (slot->tunnelActive || slot->xdomainActive || slot->xdomainProbed)) {
+                            // Match either lane0 or lane1 unplug event to cleanly tear down PCIe or XDomain
+                            fPendingProbeMask |= (1U << i);
+                            fHotPlugTimer->setTimeoutMS(100);
+                        }
+                    }
+                    break;
                 }
-                break;
             }
         }
     } else if (pdf == kUSB4PkgError && wordCount >= 3) {
@@ -2311,10 +2410,10 @@ void OpenUSB4::handleAsyncPacket(uint8_t pdf, const uint32_t *beWords, uint32_t 
             }
         } else {
             icmHandleEvent(hostWords, n);
-        }
-        fLinkDiagDirty = true;
-        if (fHotPlugTimer) {
-            fHotPlugTimer->setTimeoutMS(80);
+            fLinkDiagDirty = true;
+            if (fHotPlugTimer) {
+                fHotPlugTimer->setTimeoutMS(80);
+            }
         }
     } else if (pdf == kUSB4PkgXDomainReq || pdf == kUSB4PkgXDomainResp) {
         bool isReq = (pdf == kUSB4PkgXDomainReq);
@@ -3433,7 +3532,7 @@ void OpenUSB4::publishHostTbTopology(uint16_t vid, uint16_t did, uint8_t rev,
         return;
     }
     fTbRootSwitch->setName("IOThunderboltSwitchUSB4");
-    uint32_t reportVer = (hrVer >= 0x10U) ? 0x20U : 0x03U; // 0x20 => "Thunderbolt/USB4 Bus"
+    uint32_t reportVer = usb4VersionIsUsb4(hrVer) ? 0x20U : 0x03U; // 0x20 => "Thunderbolt/USB4 Bus"
     tbSetSwitchProperties(fTbRootSwitch, 0, 0, hostUid, vid, did, rev,
                           reportVer, upPort,
                           tbLookupVendorName(vid), tbLookupModelName(vid, did));
@@ -3519,7 +3618,7 @@ void OpenUSB4::publishDownstreamTbNode(USB4PortSlot *slot, uint64_t dsRoute,
                             dsCurSpd0, dsCurW0, dsCurSpd0, dsCurW0);
     slot->dsLinkPortNode = linkPort;
 
-    const bool isUsb4 = (dsVer >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(dsVer);
     IOThunderboltSwitch *dsSw = isUsb4
         ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
         : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
@@ -3576,7 +3675,7 @@ void OpenUSB4::publishIcmDownstreamTbNode(USB4PortSlot *slot) {
     tbSetPortLinkProperties(slot->dsLinkPortNode, upPort, 0, 1,
                             curSpd, curW, curSpd, curW, maxSupSpd);
 
-    const bool isUsb4 = (slot->icmDsVer >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(slot->icmDsVer);
     if (slot->dsSwitchNode) {
         bool curIsUsb4 = (OSDynamicCast(IOThunderboltSwitchUSB4, slot->dsSwitchNode) != nullptr);
         if (curIsUsb4 != isUsb4) {
@@ -3634,15 +3733,18 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         uint8_t  rev = static_cast<uint8_t>((dsSw[1] >> 24) & 0xffU);
         uint8_t  ver = static_cast<uint8_t>((dsSw[4] >> 24) & 0xffU);
         if (vid != 0 && vid != 0xffffU) {
-            // For TB3 routers (ver < 0x10), ROUTER_CS_0 holds Intel silicon IDs
-            // (e.g. 0x8086:0x15D3) rather than product Vendor/Model IDs; preserve
-            // the real DROM VSS IDs already delivered by ICM_EVENT_DEVICE_CONNECTED.
-            if (!slot->icmDsHasEventIds || ver >= 0x10U) {
+            // For pre-USB4 TB3 routers (USB4 major == 0, including Alpine Ridge ver=0x02
+            // and Titan Ridge ver=0x10), ROUTER_CS_0 holds Intel silicon IDs
+            // (e.g. 0x8086:0x15D3 / 0x15EF) rather than product Vendor/Model IDs;
+            // preserve the real DROM VSS IDs delivered by ICM_EVENT_DEVICE_CONNECTED.
+            if (!slot->icmDsHasEventIds || usb4VersionIsUsb4(ver)) {
                 slot->icmDsVid = vid;
                 slot->icmDsDid = did;
             }
             slot->icmDsRev = rev;
             slot->icmDsVer = ver;
+            slot->icmDsCfgVerified = true;
+            slot->icmDsEnrichRetries = 0;
             if (dsUpPort != 0) {
                 slot->icmDsUpPort = dsUpPort;
             } else {
@@ -3652,9 +3754,9 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
                 }
             }
         }
-        // Only USB4 routers (ver >= 0x10) expose a 64-bit UID in ROUTER_CS_7..8;
-        // on TB3 routers those registers do not hold the UID (keep ep_uuid UID).
-        if (slot->icmDsVer >= 0x10U) {
+        // Only USB4 routers (USB4 major >= 1, ver >= 0x20) expose a 64-bit UID in
+        // ROUTER_CS_7..8; on TB3 routers (Alpine/Titan Ridge) keep the ep_uuid UID.
+        if (usb4VersionIsUsb4(slot->icmDsVer)) {
             uint32_t uidDw[2] = {0, 0};
             if (cfgRead(slot->icmDsRoute, kUSB4SpaceSwitch, 0, USB4_ROUTER_CS_7, 2, uidDw, 120)) {
                 uint64_t uid = (static_cast<uint64_t>(uidDw[0]) << 32) | uidDw[1];
@@ -3663,7 +3765,7 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
                 }
             }
         }
-        if (fIcmProtoVersion >= 3 && slot->icmDsVer >= 0x10U) {
+        if (fIcmProtoVersion >= 3 && usb4VersionIsUsb4(slot->icmDsVer)) {
             USB4RouterProbe dromProbe;
             bzero(&dromProbe, sizeof(dromProbe));
             dromProbe.ver = slot->icmDsVer;
@@ -3696,12 +3798,32 @@ void OpenUSB4::enrichIcmDownstreamTbNode(USB4PortSlot *slot) {
         slot->icmDsCurWidth = hCurW;
     }
 
-    char key[48], diag[128];
+    if (!slot->icmDsCfgVerified) {
+        // Check local Host Router USB4 PORT_CS_18.TCM (TBT3-Compatible Mode):
+        // even if downstream cfgRead is still settling after hotplug, TCM=1 tells us
+        // immediately that the attached link partner is Thunderbolt 3 (not USB4).
+        if (slot->usb4CapOff != 0) {
+            uint32_t cs18 = 0;
+            if (cfgRead(0, kUSB4SpacePort, slot->lane0Port,
+                        slot->usb4CapOff + USB4_PORT_CS_18, 1, &cs18, 100) &&
+                (cs18 & USB4_PORT_CS_18_TCM)) {
+                slot->icmDsVer = 0x03U;
+            }
+        }
+        if (slot->icmDsEnrichRetries < 4U) {
+            // Hot-plug timing window: firmware may still be bringing up the TB3/USB4
+            // downstream router at +120ms; retry a few times before falling back to Watchdog.
+            slot->icmDsEnrichRetries++;
+            slot->icmDsProbePending = true;
+        }
+    }
+
+    char key[48], diag[144];
     snprintf(key, sizeof(key), "Stage6_ICM_DS_P%02u", slot->lane0Port);
-    snprintf(diag, sizeof(diag), "cfg=%s vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x",
-             swReadOk ? "ok" : "fallback",
+    snprintf(diag, sizeof(diag), "cfg=%s vid=0x%04x did=0x%04x rev=0x%02x ver=0x%02x spd=0x%x w=0x%x tries=%u",
+             slot->icmDsCfgVerified ? "ok" : "fallback",
              slot->icmDsVid, slot->icmDsDid, slot->icmDsRev, slot->icmDsVer,
-             slot->icmDsCurSpeed, slot->icmDsCurWidth);
+             slot->icmDsCurSpeed, slot->icmDsCurWidth, slot->icmDsEnrichRetries);
     setProperty(key, diag);
 
     publishIcmDownstreamTbNode(slot);
@@ -3816,7 +3938,7 @@ bool OpenUSB4::icmUsb4DromReadBlock(uint64_t route, uint32_t dwAddr, uint32_t dw
 
 void OpenUSB4::readRouterDromICM(uint64_t route, USB4RouterProbe *out) {
     if (!out || route == 0 || !fIcmMode || fIcmOps == kUSB4IcmOpsAlpineRidge ||
-        fIcmProtoVersion < 3 || out->ver < 0x10U) {
+        fIcmProtoVersion < 3 || !usb4VersionIsUsb4(out->ver)) {
         return;
     }
     // Read the first 16 bytes (4 dwords) to get device_rom_revision & data_len.
@@ -3991,7 +4113,7 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     tbSetPortLinkProperties(link, r2->upPort, 0, 1, curSpd, curW, curSpd, curW);
     slot->ds2LinkPortNode = link;
 
-    const bool isUsb4 = (r2->ver >= 0x10U);
+    const bool isUsb4 = usb4VersionIsUsb4(r2->ver);
     IOThunderboltSwitch *sw = isUsb4
         ? static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchUSB4))
         : static_cast<IOThunderboltSwitch *>(OSTypeAlloc(IOThunderboltSwitchType4));
@@ -4000,12 +4122,20 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
         removeDownstream2TbNode(slot);
         return;
     }
-    uint16_t repVid = r2->dromVendorId ? r2->dromVendorId : r2->vid;
-    uint16_t repDid = r2->dromVendorId ? r2->dromModelId  : r2->did;
+    const bool useCachedDs2 = (slot->icmDs2Route == route2);
+    const bool useCachedTb3 = (useCachedDs2 && !isUsb4 && !r2->hasDrom);
+    uint16_t repVid = r2->dromVendorId ? r2->dromVendorId
+                    : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) ? slot->icmDs2Vid : r2->vid);
+    uint16_t repDid = r2->dromVendorId ? r2->dromModelId
+                    : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Did != 0) ? slot->icmDs2Did : r2->did);
     uint8_t  repRev = r2->hasDromRev   ? r2->dromModelRev : r2->rev;
-    const char *vName = (r2->vendorName[0] != '\0') ? r2->vendorName : tbLookupVendorName(repVid);
-    const char *mName = (r2->modelName[0] != '\0')  ? r2->modelName  : tbLookupModelName(repVid, repDid);
-    uint64_t uid = readRouterUID(route2, repVid, repDid, (r2->upLaneCap != 0 && isUsb4));
+    const char *vName = (r2->vendorName[0] != '\0') ? r2->vendorName
+                      : ((useCachedDs2 && slot->icmDs2VendorName[0] != '\0') ? slot->icmDs2VendorName : tbLookupVendorName(repVid));
+    const char *mName = (r2->modelName[0] != '\0')  ? r2->modelName
+                      : ((useCachedDs2 && slot->icmDs2ModelName[0] != '\0')  ? slot->icmDs2ModelName  : tbLookupModelName(repVid, repDid));
+    uint64_t uid = (useCachedTb3 && slot->icmDs2Uid != 0)
+                 ? slot->icmDs2Uid
+                 : readRouterUID(route2, repVid, repDid, (r2->upLaneCap != 0 && isUsb4));
     uint32_t reportVer = isUsb4 ? 0x20U : 0x03U;
     sw->setName(isUsb4 ? "IOThunderboltSwitchUSB4" : "IOThunderboltSwitchType4");
     tbSetSwitchProperties(sw, 2, route2, uid, repVid, repDid, repRev, reportVer, r2->upPort,
@@ -4072,6 +4202,15 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
         if (slot->ds2SwitchNode) {
             removeDownstream2TbNode(slot);
         }
+        if (!training) {
+            slot->icmDs2HasEventIds = false;
+            slot->icmDs2Route = 0;
+            slot->icmDs2Uid = 0;
+            slot->icmDs2Vid = 0;
+            slot->icmDs2Did = 0;
+            slot->icmDs2VendorName[0] = '\0';
+            slot->icmDs2ModelName[0] = '\0';
+        }
         setProperty(key, training ? "none_training" : "none");
         return training;
     }
@@ -4088,12 +4227,20 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
         return true;
     }
     publishDownstream2TbNode(slot, route2, child, childLaneCap, &r2);
+    const bool useCachedDs2 = (slot->icmDs2Route == route2);
+    const bool useCachedTb3 = (useCachedDs2 && !usb4VersionIsUsb4(r2.ver) && !r2.hasDrom);
+    uint16_t diagVid = r2.dromVendorId ? r2.dromVendorId
+                     : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Vid != 0) ? slot->icmDs2Vid : r2.vid);
+    uint16_t diagDid = r2.dromVendorId ? r2.dromModelId
+                     : ((useCachedTb3 && slot->icmDs2HasEventIds && slot->icmDs2Did != 0) ? slot->icmDs2Did : r2.did);
+    const char *diagV = (r2.vendorName[0] != '\0') ? r2.vendorName
+                      : (useCachedDs2 ? slot->icmDs2VendorName : "");
+    const char *diagM = (r2.modelName[0] != '\0') ? r2.modelName
+                      : (useCachedDs2 ? slot->icmDs2ModelName : "");
     snprintf(val, sizeof(val),
              "published route=0x%llx via_port=%u VID=0x%04x DID=0x%04x up=%u ver=0x%02x drom=%u v=\"%s\" m=\"%s\"",
-             (unsigned long long)route2, child,
-             r2.dromVendorId ? r2.dromVendorId : r2.vid,
-             r2.dromVendorId ? r2.dromModelId  : r2.did,
-             r2.upPort, r2.ver, r2.hasDrom ? 1 : 0, r2.vendorName, r2.modelName);
+             (unsigned long long)route2, child, diagVid, diagDid,
+             r2.upPort, r2.ver, r2.hasDrom ? 1 : 0, diagV, diagM);
     setProperty(key, val);
     return false;
 }
@@ -4129,12 +4276,21 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDsConnected = false;
             slot->icmDsProbePending = false;
             slot->icmDsHasEventIds = false;
+            slot->icmDsCfgVerified = false;
+            slot->icmDsEnrichRetries = 0;
             slot->icmDsRoute = 0;
             slot->icmDsUid = 0;
             slot->icmDsVid = 0;
             slot->icmDsDid = 0;
             slot->icmDsVendorName[0] = '\0';
             slot->icmDsModelName[0] = '\0';
+            slot->icmDs2HasEventIds = false;
+            slot->icmDs2Route = 0;
+            slot->icmDs2Uid = 0;
+            slot->icmDs2Vid = 0;
+            slot->icmDs2Did = 0;
+            slot->icmDs2VendorName[0] = '\0';
+            slot->icmDs2ModelName[0] = '\0';
             slot->icmDsProbeTries = 0;
             if (st == 1U && slot->hotPlugRetries < 6) { // TRAINING: look again shortly
                 slot->hotPlugRetries++;
@@ -4153,7 +4309,8 @@ void OpenUSB4::icmReportDownstream(const char *why) {
         slot->lane0SupWidth = supW;
 
         const uint64_t route1 = slot->lane0Port; // hop 1 = host lane-0 port number
-        const bool fallbackPublished = (slot->dsSwitchNode && slot->icmDsProbeTries == 0xffU);
+        const bool fallbackPublished = (slot->dsSwitchNode &&
+                                        (slot->icmDsProbeTries == 0xffU || !slot->icmDsCfgVerified));
         const bool needPublish = (!slot->dsSwitchNode || fallbackPublished);
         USB4RouterProbe r1;
         // Only perform the USB4 DROM read when publishing a newly detected router.
@@ -4163,7 +4320,7 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             if (fallbackPublished) {
                 removeDownstreamTbNode(slot);
             }
-            const bool useCachedTb3 = (r1.ver < 0x10U && !r1.hasDrom);
+            const bool useCachedTb3 = (!usb4VersionIsUsb4(r1.ver) && !r1.hasDrom);
             uint16_t repVid = r1.dromVendorId ? r1.dromVendorId
                             : ((useCachedTb3 && slot->icmDsHasEventIds && slot->icmDsVid != 0) ? slot->icmDsVid : r1.vid);
             uint16_t repDid = r1.dromVendorId ? r1.dromModelId
@@ -4183,6 +4340,9 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDsUpPort = r1.upPort;
             slot->icmDsCurSpeed = curSpd ? curSpd : 0x04U;
             slot->icmDsCurWidth = curW ? curW : 0x01U;
+            slot->icmDsCfgVerified = true;
+            slot->icmDsEnrichRetries = 0;
+            slot->icmDsProbePending = false;
             slot->icmDsProbeTries = 0;
             snprintf(val, sizeof(val),
                      "published (%s) route=0x%llx VID=0x%04x DID=0x%04x rev=0x%02x up=%u ver=0x%02x spd=0x%x w=%u drom=%u v=\"%s\" m=\"%s\"",
@@ -4219,9 +4379,11 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             }
         }
     }
-    if (retry && fHotPlugTimer) {
+    if (retry) {
         fLinkDiagDirty = true;
-        fHotPlugTimer->setTimeoutMS(300);
+        if (fHotPlugTimer && !fIcmEventsBlocked) {
+            fHotPlugTimer->setTimeoutMS(300);
+        }
     }
 }
 
@@ -5420,7 +5582,7 @@ void OpenUSB4::interruptOccurred(OSObject *owner, IOInterruptEventSource * /*src
 
 void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     OpenUSB4 *self = OSDynamicCast(OpenUSB4, owner);
-    if (!self || !self->fRingsStarted) {
+    if (!self || !self->fRingsStarted || self->fIcmEventsBlocked) {
         return;
     }
     bool diagWasDirty = self->fLinkDiagDirty;
@@ -5453,6 +5615,16 @@ void OpenUSB4::hotPlugTimerFired(OSObject *owner, IOTimerEventSource *sender) {
                 self->publishLinkDiagnostics("Event");
             }
             self->setRx0InterruptMask(true);
+            bool needEnrichRetry = false;
+            for (uint8_t i = 0; i < self->fPortCount; i++) {
+                if (self->fPorts[i].icmDsProbePending) {
+                    needEnrichRetry = true;
+                    break;
+                }
+            }
+            if (needEnrichRetry && sender) {
+                sender->setTimeoutMS(350);
+            }
         }
         return;
     }
@@ -5938,6 +6110,8 @@ IOReturn OpenUSB4::setPowerState(unsigned long powerStateOrdinal, IOService * /*
                 if (fIcmMode && (fPorts[i].icmDsConnected || fPorts[i].dsSwitchNode)) {
                     fPorts[i].icmDsConnected = false;
                     fPorts[i].icmDsProbePending = false;
+                    fPorts[i].icmDsCfgVerified = false;
+                    fPorts[i].icmDsEnrichRetries = 0;
                     fPorts[i].icmDsRoute = 0;
                     removeDownstreamTbNode(&fPorts[i]);
                 }

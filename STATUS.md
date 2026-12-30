@@ -90,7 +90,8 @@
 - **后续按需可扩展项（非阻塞）**：
   - **社区多平台通用化**：内置 Intel 11 代～Arrow Lake 集成 NHI/TRP ID 映射表与 Release 打包；
   - **协议扩展**：USB4 内部 DisplayPort 隧道（本机 Type-C DP Alt Mode 走独立物理通道不受影响）、USB4 XDomain（雷电网络）及多级菊花链（`Depth >= 2`）；
-  - **多设备兼容**：外接雷电扩展坞 / PCIe eGPU / USB4 Hub 时再补充多协议与多级拓扑测试。
+  - **多设备兼容**：外接雷电扩展坞 / PCIe eGPU / USB4 Hub 时再补充多协议与多级拓扑测试；
+  - **系统信息实时协商速率与 `Link Status: 0x2`（TODO / 低优先级）**：当前报告节点采用 `CurrentPowerState = 0` + `RTPC = Yes`（macOS `SPThunderboltReporter` 静态查表固定显示理论上限 `Up to 40 Gb/s` 与 `Link Status: 0x101`，实际 20G/40G 协商速率已在 `ioreg` `Stage8_Link` 中如实上报）。若需在「系统信息」中直接显示实时速率（如 20G 半速线显示 `20 Gb/s`）及 `Link Status: 0x2`，需为 `IOThunderboltController` 实现兼容系统 `IOThunderboltLib.plugin` 的 `IOUserClient`（支持 `FindCapability` / `ConfigRead`）并将 `CurrentPowerState` 置为 `1`。因 x86 macOS 止步 Tahoe，后续按需再评估实现。
 
 ---
 
