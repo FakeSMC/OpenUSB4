@@ -2356,6 +2356,11 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDs2VendorName[0] = '\0';
                 slot->icmDs2ModelName[0] = '\0';
                 removeDownstreamTbNode(slot);
+                // Mirror the depth-2 path below: leave a tombstone in the depth-1
+                // Stage6 diagnostic key so a stale "cfg=ok" does not survive unplug.
+                char dsKey[40];
+                snprintf(dsKey, sizeof(dsKey), "Stage6_ICM_DS_P%02u", slot->lane0Port);
+                setProperty(dsKey, "removed (ICM_Event)");
             }
         } else if (!ar && route != 0 && (route >> 8) != 0 && (route >> 16) == 0) {
             USB4PortSlot *slot = findSlotByLanePort(static_cast<uint8_t>(route & 0x3fULL));
