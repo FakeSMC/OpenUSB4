@@ -110,6 +110,12 @@ struct USB4PortSlot {
     uint16_t                 icmDs2Did;
     char                     icmDs2VendorName[64];
     char                     icmDs2ModelName[64];
+
+    // One-shot recovery for a Depth-2 router published without authoritative
+    // identity (no DROM and no cached ICM event metadata).
+    bool                     icmDs2DegradedArmed;
+    bool                     icmDs2RetrainTried;
+    uint8_t                  icmDs2DegradedTicks;
 };
 
 class OpenUSB4 : public IOService {
@@ -384,7 +390,7 @@ private:
     bool waitIcmNvmAuth(uint32_t maxWaitMs, uint32_t pollIntervalMs, uint32_t *outFwSts);
     void initLocalHostUuid(uint16_t vid, uint16_t did);
     bool icmDriverReady(uint32_t timeoutMsOverride = 0, uint32_t maxAttemptsOverride = 0);
-    bool icmResetPhyPort(uint8_t phyPort);
+    bool icmResetPhyPort(uint8_t phyPort, bool markColdBoot = true);
     void icmResetConnectedPhyPorts();
     void enqueueIcmEvent(const uint8_t *hostPkt, uint32_t payloadLen);
     bool icmInit(bool isWake = false);
@@ -468,6 +474,7 @@ private:
     void readRouterDromICM(uint64_t route, USB4RouterProbe *out);
     bool probeRouterReadOnly(uint64_t route, USB4RouterProbe *out, bool readDrom);
     void icmReportDownstream(const char *why);
+    void icmCheckDegradedDs2();
     bool icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1);
     void publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uint8_t downPort,
                                   uint8_t downLaneCap, const USB4RouterProbe *r2);

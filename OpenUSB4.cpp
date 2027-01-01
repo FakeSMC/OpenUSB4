@@ -1744,7 +1744,7 @@ void OpenUSB4::enqueueIcmEvent(const uint8_t *hostPkt, uint32_t payloadLen) {
 // Toggling PHY_PORT_CS1_LINK_DISABLE forces the same physical link retrain as
 // a manual cable replug, so the firmware re-emits DEVICE_CONNECTED and
 // XDOMAIN_CONNECTED once we are ready to receive them.
-bool OpenUSB4::icmResetPhyPort(uint8_t phyPort) {
+bool OpenUSB4::icmResetPhyPort(uint8_t phyPort, bool markColdBoot) {
     uint8_t port0 = phyPort ? 3 : 1;
     uint8_t port1 = phyPort ? 4 : 2;
     uint32_t val0 = 0, val1 = 0;
@@ -1804,8 +1804,10 @@ bool OpenUSB4::icmResetPhyPort(uint8_t phyPort) {
     // pre-built the XDomain before we were ready to receive its notifications.
     // Flag this so xdomainOnConnect() can send a single TBIP_LOGOUT to reset
     // the peer's login state (Linux tbnet_shutdown() equivalent).
-    fColdBootPretrainedLink = true;
-    setProperty("Stage2_ICM_ColdBootPretrained", "yes");
+    if (markColdBoot) {
+        fColdBootPretrainedLink = true;
+        setProperty("Stage2_ICM_ColdBootPretrained", "yes");
+    }
     setProperty(key, "retrained");
     LOG("ICM: phyPort%u link retrained", phyPort);
     return true;
@@ -2261,6 +2263,7 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDs2Route = route;
                 if (epInfo.hasVss) {
                     slot->icmDs2HasEventIds = true;
+                    slot->icmDs2RetrainTried = false;
                     slot->icmDs2Vid = epInfo.vssVendor;
                     slot->icmDs2Did = epInfo.vssModel;
                 }
@@ -2355,6 +2358,14 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDs2Did = 0;
                 slot->icmDs2VendorName[0] = '\0';
                 slot->icmDs2ModelName[0] = '\0';
+                if (slot->icmDs2DegradedArmed) {
+                    char retrainVal[64];
+                    snprintf(retrainVal, sizeof(retrainVal),
+                             "cleared (disconnect) ticks=%u", slot->icmDs2DegradedTicks);
+                    setProperty("Stage6_ICM_DS_Retrain", retrainVal);
+                }
+                slot->icmDs2DegradedArmed = false;
+                slot->icmDs2DegradedTicks = 0;
                 removeDownstreamTbNode(slot);
                 // Mirror the depth-2 path below: leave a tombstone in the depth-1
                 // Stage6 diagnostic key so a stale "cfg=ok" does not survive unplug.
@@ -2377,6 +2388,15 @@ void OpenUSB4::icmHandleEvent(const uint32_t *hostWords, uint32_t wordCount) {
                 slot->icmDs2Did = 0;
                 slot->icmDs2VendorName[0] = '\0';
                 slot->icmDs2ModelName[0] = '\0';
+                if (slot->icmDs2DegradedArmed) {
+                    char retrainVal[64];
+                    snprintf(retrainVal, sizeof(retrainVal),
+                             "cleared (ds2 disconnect) ticks=%u", slot->icmDs2DegradedTicks);
+                    setProperty("Stage6_ICM_DS_Retrain", retrainVal);
+                }
+                slot->icmDs2DegradedArmed = false;
+                slot->icmDs2RetrainTried = false;
+                slot->icmDs2DegradedTicks = 0;
                 removeDownstream2TbNode(slot);
                 char ds2Key[40];
                 snprintf(ds2Key, sizeof(ds2Key), "Stage6_ICM_DS2_P%02u", slot->lane0Port);
@@ -4312,6 +4332,35 @@ void OpenUSB4::publishDownstream2TbNode(USB4PortSlot *slot, uint64_t route2, uin
     LOG("Stage 6: Published 2nd-hop %s %s on Receptacle %u (route=0x%llx vid=0x%04x did=0x%04x uid=0x%llx)",
         vName, mName, slot->receptacleId, (unsigned long long)route2,
         repVid, repDid, (unsigned long long)uid);
+
+    // A Depth-2 router without USB4 DROM and without cached ICM event identity
+    // exposes only placeholder IDs/names from ROUTER_CS_0. If it was published
+    // before the firmware's DEVICE_CONNECTED metadata arrived, arm a bounded
+    // watchdog recovery: after a few ticks, retrain the host PHY once so the
+    // firmware re-emits the device event stream. The retrain latch stays set
+    // until authoritative event identity arrives, preventing a retrain loop.
+    if (!r2->hasDrom && !slot->icmDs2HasEventIds) {
+        if (!slot->icmDs2RetrainTried) {
+            slot->icmDs2DegradedArmed = true;
+            slot->icmDs2DegradedTicks = 0;
+            char val[96];
+            snprintf(val, sizeof(val), "armed route=0x%llx ticks=0",
+                     (unsigned long long)route2);
+            setProperty("Stage6_ICM_DS_Retrain", val);
+            LOG("ICM: Depth-2 P%02u route=0x%llx published without event IDs, retrain armed",
+                slot->lane0Port, (unsigned long long)route2);
+        }
+    } else {
+        if (slot->icmDs2DegradedArmed) {
+            char val[96];
+            snprintf(val, sizeof(val), "cleared route=0x%llx ticks=%u",
+                     (unsigned long long)route2, slot->icmDs2DegradedTicks);
+            setProperty("Stage6_ICM_DS_Retrain", val);
+        }
+        slot->icmDs2DegradedArmed = false;
+        slot->icmDs2DegradedTicks = 0;
+        slot->icmDs2RetrainTried = false;
+    }
 }
 
 // Find a lane adapter with an active (CL0) link below router 1 and report the
@@ -4367,6 +4416,14 @@ bool OpenUSB4::icmReportSecondHop(USB4PortSlot *slot, const USB4RouterProbe *r1)
             removeDownstream2TbNode(slot);
         }
         if (!training) {
+            if (slot->icmDs2DegradedArmed) {
+                char retrainVal[64];
+                snprintf(retrainVal, sizeof(retrainVal),
+                         "cleared (no child) ticks=%u", slot->icmDs2DegradedTicks);
+                setProperty("Stage6_ICM_DS_Retrain", retrainVal);
+                slot->icmDs2DegradedArmed = false;
+                slot->icmDs2DegradedTicks = 0;
+            }
             slot->icmDs2HasEventIds = false;
             slot->icmDs2Route = 0;
             slot->icmDs2Uid = 0;
@@ -4455,6 +4512,14 @@ void OpenUSB4::icmReportDownstream(const char *why) {
             slot->icmDs2Did = 0;
             slot->icmDs2VendorName[0] = '\0';
             slot->icmDs2ModelName[0] = '\0';
+            if (slot->icmDs2DegradedArmed) {
+                char retrainVal[64];
+                snprintf(retrainVal, sizeof(retrainVal),
+                         "cleared (%s link down) ticks=%u", why, slot->icmDs2DegradedTicks);
+                setProperty("Stage6_ICM_DS_Retrain", retrainVal);
+            }
+            slot->icmDs2DegradedArmed = false;
+            slot->icmDs2DegradedTicks = 0;
             slot->icmDsProbeTries = 0;
             if (st == 1U && slot->hotPlugRetries < 6) { // TRAINING: look again shortly
                 slot->hotPlugRetries++;
@@ -4548,6 +4613,57 @@ void OpenUSB4::icmReportDownstream(const char *why) {
         if (fHotPlugTimer && !fIcmEventsBlocked && !fSleeping) {
             fHotPlugTimer->setTimeoutMS(300);
         }
+    }
+}
+
+void OpenUSB4::icmCheckDegradedDs2() {
+    if (!fIsDiscrete || fIcmOps == kUSB4IcmOpsAlpineRidge || !fRingsStarted || !fTbRootSwitch) {
+        return;
+    }
+
+    for (uint8_t i = 0; i < fPortCount && i < MAX_USB4_PORTS; i++) {
+        USB4PortSlot *slot = &fPorts[i];
+        if (!slot->icmDs2DegradedArmed) {
+            continue;
+        }
+
+        // The firmware event stream may have supplied the authoritative identity
+        // after the node was initially published, or the node may have been
+        // removed by a concurrent topology change. Neither case needs a retrain.
+        if (slot->icmDs2HasEventIds || !slot->ds2SwitchNode) {
+            char val[64];
+            snprintf(val, sizeof(val), "cleared (%s)",
+                     slot->icmDs2HasEventIds ? "event identity" : "no node");
+            setProperty("Stage6_ICM_DS_Retrain", val);
+            slot->icmDs2DegradedArmed = false;
+            slot->icmDs2DegradedTicks = 0;
+            if (slot->icmDs2HasEventIds) {
+                slot->icmDs2RetrainTried = false;
+            }
+            continue;
+        }
+
+        if (slot->icmDs2DegradedTicks < 0xffU) {
+            slot->icmDs2DegradedTicks++;
+        }
+        if (slot->icmDs2DegradedTicks < 3U) {
+            continue;
+        }
+
+        // Host lane ports 1/2 belong to PHY port 0; ports 3/4 to PHY port 1.
+        const uint8_t phyPort = (slot->lane0Port >= 3U) ? 1U : 0U;
+        const uint8_t ticks = slot->icmDs2DegradedTicks;
+        const bool ok = icmResetPhyPort(phyPort, false);
+        slot->icmDs2DegradedArmed = false;
+        slot->icmDs2RetrainTried = true;
+        slot->icmDs2DegradedTicks = 0;
+
+        char val[64];
+        snprintf(val, sizeof(val), "retrained phyPort=%u ok=%u ticks=%u",
+                 phyPort, ok ? 1U : 0U, ticks);
+        setProperty("Stage6_ICM_DS_Retrain", val);
+        LOG("ICM: Depth-2 P%02u retrain phyPort=%u ok=%u ticks=%u",
+            slot->lane0Port, phyPort, ok ? 1U : 0U, ticks);
     }
 }
 
@@ -5919,6 +6035,7 @@ void OpenUSB4::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
             // published Depth-1/Depth-2 downstream nodes with live lane state.
             self->setRx0InterruptMask(false);
             self->icmReportDownstream("Watchdog");
+            self->icmCheckDegradedDs2();
             self->setRx0InterruptMask(true);
         }
         self->scheduleWatchdog();
